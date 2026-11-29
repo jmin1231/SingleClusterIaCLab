@@ -26,7 +26,8 @@ The lab is walked as 13 phases (0 to 12), in the order the code runs; the two pl
 | Reference | R1-R6 | | |
 | Appendix A | | | Decisions and dropped designs |
 | Appendix B | | Nothing runs: read after Phase 11 | Documents that describe an older build: `docs/diagram/lld/` |
-| Appendix C | C1-C11 | Nothing runs: changes marked, not applied | Pending changes and where they are marked |
+| Appendix C | C1-C21 | Nothing runs: changes marked, not applied | Pending changes and where they are marked |
+| Appendix D | D1-D10 | Nothing runs: notes for the exam | Exam build notes: a simpler from-scratch version of the same design, biggest risks only |
 
 ## Phase 0: Orientation
 
@@ -159,6 +160,12 @@ Sources for the picture: networks `terraform/network.tf:1-62`; VM sizes and addr
 
 > **Marked change (not applied), C11:** Update the stale parts of `README.md` and the HLD listed in this step's Watch out, and the LLD pages in Appendix B (or delete the LLD pages and point to Phase 8 and Step 11.1). See Appendix C.
 
+> **Marked change (not applied), C16:** Add a "Known limitations" section to `README.md`. The text is ready in `review/2026-11-25-senior-pass2/README.md`, section 8b (local only). Before pasting, edit two things:
+> - The M2 row: name what C14 fixed and what is left (for example "Gitea still runs as uid 1000, the operator's uid"), and drop "Alloy runs as root with / mounted" once C14's Alloy part is live.
+> - Add a "Next step" line for the container platform: rootful Quadlet with `UserNS=auto` and `:U` volumes, which gives every container its own uid range (Quadlet calls `podman` directly; docker-compose drops `:U`). Not rootless per-service accounts: containers of different rootless users cannot share `lab-backend`, rootless port forwarding may hide the client IP that Traefik's allowlists check (`host-only`, `flux-and-host`), and rootless cannot bind :443 or :53. Alloy as a native systemd service (`DynamicUser=yes`, `SupplementaryGroups=systemd-journal`) instead of a container with `/` mounted.
+>
+> See Appendix C.
+
 ## Phase 1: Entry: shell shim, Python entry, shared library, commit
 
 This phase is the code that runs on every `sudo ./bootstrap.sh <command>` before the first host step. The shell shim checks sudo and Python and hands over to `main.py`. `main.py` parses the command, starts logging, takes a single-run lock and dispatches. Behind it sit the shared library (`lib/config.py`, `lib/log.py`, `lib/system.py`) and the package layout that makes the imports work. Last comes the command gate: `up` refuses an initialized lab, `update` and `teardown` refuse a fresh one. For `up` and `update`, the gate is followed by `gitea.commit_changes()`, which commits the working tree as the operator before `platform_up` step 1. Afterwards you have a root Python process that holds `state/run.lock`, logs to the console and to `state/bootstrap.log`, and (for up/update) a local commit that is exactly the tree the host steps are about to apply.
@@ -220,8 +227,29 @@ This phase is the code that runs on every `sudo ./bootstrap.sh <command>` before
 - The apt fallback cannot fix anything. `/usr/bin/python3` belongs to `python3-minimal`, so installing `python3.12` does not change what `python3` runs. On 24.04 the check passes anyway.
 - The check looks only at the environment. A `sudo -i` shell still carries `SUDO_UID`, so running `./bootstrap.sh` inside it passes. Running `sudo ./bootstrap.sh` from that root shell sets `SUDO_UID=0` and is refused.
 - `bootstrap.sh` checks `SUDO_UID` but not `SUDO_GID`. sudo always sets both, and `gitea.git()` and `ssh_access.up()` read both.
+- Nothing checks the host OS. The Python check is a side effect of Ubuntu 24.04, not the real contract: on a host upgraded to 26.04 it passes, while the podman repo is still pinned to `xUbuntu_24.04` (`podman/config/config.py:14`, `podman/files/lab-alvistack.list:1`). `preflight` checks only `/dev/kvm` (Step 2.1).
+- `check_python_version` hides its errors (`2>/dev/null`), so a missing or broken `python3` shows up only as "too old", without the reason.
 
-> **Marked change (not applied), C4:** Replace `ensure_python` and its apt fallback with a plain check that stops with a clear message (`check_python_version || die "python3 >= 3.12 required (Ubuntu 24.04)"`), and drop `log()`, `QUIET` and `PYTHON_PKG`, which only serve the fallback. The fallback cannot work (see Watch out). See Appendix C.
+> **Marked change (not applied), C4 (revised 2026-11-26):** Replace `ensure_python` and its apt fallback with a check of the host OS, which is what the lab really depends on:
+>
+> ```bash
+> ensure_ubuntu_2404() {
+>     # The host is pinned to 24.04: the podman repo (podman/config/config.py:14) and Python 3.12
+>     # (lib/log.py uses typing.override), which 24.04's python3 always is.
+>     . /etc/os-release
+>     [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 24.04 ]] \
+>         || die "Ubuntu 24.04 required (this host: ${PRETTY_NAME:-unknown})"
+> }
+> ```
+>
+> `main()` becomes `cd`, `ensure_root`, `ensure_ubuntu_2404`, `exec python3 -B main.py "$@"`. Drop `check_python_version`, `ensure_python`, `log()`, `QUIET`, `PYTHON_PKG` and `PYTHON`, which only serve the Python check and its fallback (about 53 -> 27 lines).
+>
+> Why the OS and not Python:
+> - On 24.04 the Python check cannot fail. `ubuntu-minimal` depends on `python3`, `python3-minimal` has priority important, and an LTS never changes its default Python.
+> - The OS check also stops a host upgraded to 26.04. The Python check lets that through (3.13 or newer passes), while the podman repo is still pinned to `xUbuntu_24.04`.
+> - It stays in the shim, not `preflight.py`. On an older Python, `lib/log.py` fails to import before preflight runs.
+>
+> Tested read-only: it passes on this host, and against a fake 26.04 `os-release` it prints `[x] Ubuntu 24.04 required (this host: Ubuntu 26.04 LTS)` and exits 1. This revision replaces the first version of C4 (keep the Python check, drop only the fallback). See Appendix C.
 
 ### Step 1.2: Command skeleton and table of contents
 
@@ -262,6 +290,8 @@ This phase is the code that runs on every `sudo ./bootstrap.sh <command>` before
 **Watch out:**
 - The `platform_up` docstring says "unchanged steps do nothing" (`:31`). Two steps do work every run: vmfw reloads its tables (`host/vmfw.py:31-32`), and podman downloads the repo key (`podman/podman.py:16`).
 - The argparse description points readers to `build-order.md` (`:120`), which is this document.
+- `certs_changed` is edge-triggered. A run that dies between `pki.up()` and `traefik.up()` leaves the old certificate in the running container, and the next run passes False (Step 3.3, C12).
+- The lock covers the pipeline only while `follow_run` watches it. After a Ctrl-C there, the run goes on, and a new `update` runs `platform_up` under the live job (Step 5.3, C13).
 
 > **Marked change (not applied), C9:** Fix the `platform_up` docstring (`main.py:31`): "unchanged steps do nothing" is not true, because vmfw reloads its rules (Step 2.6) and podman downloads its repo key (Step 2.4) on every run. See Appendix C.
 
@@ -298,7 +328,7 @@ This phase is the code that runs on every `sudo ./bootstrap.sh <command>` before
 - `ls -ld state state/bootstrap.log`: owned by root.
 
 **Watch out:**
-- The log holds only Python's own log lines. Output from apt, compose, git, ssh-keygen and the rest goes straight to the terminal. So does the tail of a failed job's log, which `follow_run` prints with `print(..., file=sys.stderr)` (`services/gitea/gitea.py:266-267`). Use `sudo ./bootstrap.sh update 2>&1 | tee run.txt` if you want everything. All console logging goes to stderr.
+- The log holds only Python's own log lines. Output from apt, compose, git, ssh-keygen and the rest goes straight to the terminal. So does the tail of a failed job's log, which `follow_run` prints with `print(..., file=sys.stderr)` (`services/gitea/gitea.py:266-267`). All console logging goes to stderr. To capture everything, use `sudo ./bootstrap.sh update 2>&1 | tee -i run.txt; echo "exit ${PIPESTATUS[0]}"`. A plain `| tee` has two traps. `$?` is then tee's exit status (0), not bootstrap's; use `${PIPESTATUS[0]}` or `set -o pipefail`. And Ctrl-C reaches tee too: it dies before Python logs its final `[x] <cmd> interrupted`, so that line never reaches the file. `tee -i` ignores SIGINT and keeps it (both demoed 2026-11-27).
 
 ### Step 1.4: Shared settings
 
@@ -379,6 +409,15 @@ This phase is the code that runs on every `sudo ./bootstrap.sh <command>` before
 **Watch out:**
 - `apt_install`'s `apt-get update` (`:37`) lacks `-o APT::Update::Error-Mode=any`, which `bootstrap.sh:31` has. A failed index download is then only a warning, and the real error shows up later as a failed install.
 - `write_file` does not re-apply `mode` when the content is unchanged (a hand-made chmod survives). It is not atomic. It assumes the parent folder exists, so callers create it first (for example `host/ntp.py:18`, `services/gitea/runner/runner.py:50`).
+- An in-place write of a binary that is running fails with "Text file busy" (ETXTBSY), and a symlink at `dst` is followed, so the write lands on its target (both tested 2026-11-28 with the current `write_file`). Steps 2.7 and 4.8 are where this can bite.
+
+> **Marked change (not applied), C18:** Make `write_file` atomic. Write a temp file in the same folder, named so no include pattern picks it up (`dst.with_name(f".{dst.name}.tmp")`; not `*.conf`, `*.yaml`, `*.list` or `*.service`). `chmod(mode)` it before the content goes in, write, `fsync`, then `os.replace(tmp, dst)`. When the content is equal, re-apply `mode` if it differs and still return False. The rename gives `dst` a new inode: a running binary keeps the old one (no "Text file busy"), a crash leaves the old file or the new one but never half of each, and a symlink at `dst` is replaced instead of followed. The new inode is owned by root, which is fine because every destination is a root-owned system path (`/etc/...`, `/usr/local/bin`). Second part: `services/gitea/runner/runner.py:31-33` skips when the file exists, so a `VERSION` bump never installs; check `gitea-runner --version` with `toolchain.installed_version_ok` instead (I21 in the 2026-11-26 review). With both parts, a runner bump restarts `lab-runner.service` and kills a running job, so apply it with no run active (C13). Also noted in Steps 2.7 and 4.8. See Appendix C.
+
+> **Marked change (not applied), C19:** Add `enable_now(unit) -> bool`: return False if `systemctl_ok("is-enabled", unit) and systemctl_ok("is-active", unit)`, otherwise run `systemctl enable --now <unit>` and return True. It replaces the same check-and-enable block in `host/kvm.py:20-24`, `podman/podman.py:44-48` (`socket_ready()` stays for `check()`) and `host/ntp.py:27-29`. In ntp it also closes a gap: ntp checks only `is-active`, so a chrony that runs but was disabled by hand is reported as serving and stays off after the next reboot (Step 2.3). The check exists only for the "already enabled" log line, because `enable --now` is idempotent by itself (`runner.py:95` already runs `systemctl enable` on every run). Also noted in Steps 2.3, 2.4 and 2.5. See Appendix C.
+
+> **Marked change (not applied), C20:** Add a private `_apt(*args)` that runs `apt-get -qq -o DPkg::Lock::Timeout=120 <args>` with `check=True` and `env=config.APT_ENV`, and use it for the three apt calls (`:37-38`, `:40-42`, `:48-49`). The line count stays about the same. The gain is one place for the apt options, which is where `-o APT::Update::Error-Mode=any` (first Watch out bullet) would go. See Appendix C.
+
+> **Marked change (not applied), C21 (optional):** Move the "purge only what is installed" filter from `podman/podman.py:59-63` into `apt_purge`, so every `down()` survives package names apt no longer knows (today only podman's do, for when its repo is gone). Filter on the dpkg status, not on `missing_packages`: that function counts `config-files` as missing, and those are exactly the packages a purge should still clean (live example: `systemd-timesyncd` is `config-files` on this host). Keep a package unless its status is `not-installed` or `dpkg-query` fails. Also noted in Steps 2.4 and 12.2. See Appendix C.
 
 ### Step 1.6: Package layout
 
@@ -552,7 +591,7 @@ Phase 2 turns a plain Ubuntu 24.04 host into a base that the platform services a
 - `ls -l /dev/kvm; ip -4 route show default`
 - `grep 'LAN:' state/bootstrap.log | tail -1`
 
-**Watch out:** The LAN IP is read again on every run, but only then. If DHCP gives the host a new address, the vmfw DNAT and CoreDNS's `app.lab.test` keep the old one until the next `update`. On a host with two default routes, or several addresses on the card, `detect_network` takes whichever one `ip` lists first.
+**Watch out:** The LAN IP is read again on every run, but only then. If DHCP gives the host a new address, the vmfw DNAT and CoreDNS's `app.lab.test` keep the old one until the next `update`. On a host with two default routes, or several addresses on the card, `detect_network` takes whichever one `ip` lists first. preflight does not check the OS release either. The Ubuntu 24.04 check belongs in the shim, because on an older Python `lib/log.py` fails to import before preflight runs (C4, Step 1.1).
 
 ### Step 2.2: network (platform_up step 2): bridge mgmtbr1
 
@@ -628,6 +667,8 @@ Phase 2 turns a plain Ubuntu 24.04 host into a base that the platform services a
 
 **Watch out:** The VMs have no fallback NTP source, so the host's clock is the only clock the lab has. If the host is wrong, every VM follows it.
 
+> **Marked change (not applied), C19:** `up()` checks only `is-active` (`host/ntp.py:27`), so a chrony that runs but was disabled by hand is reported as serving and stays off after the next reboot. C19 uses `system.enable_now()` here, which checks `is-enabled` too. See Step 1.5 and Appendix C.
+
 ### Step 2.4: podman (platform_up step 4): container runtime
 
 **Files:**
@@ -667,6 +708,8 @@ Phase 2 turns a plain Ubuntu 24.04 host into a base that the platform services a
 
 > **Marked change (not applied), C6:** Download the alvistack key only when the keyring is missing (`podman/podman.py:16`), and write it with `system.write_file` instead of the hand-written compare-and-write (`:18-20`). Today every run needs the openSUSE mirror to be reachable. See Appendix C.
 
+> **Marked change (not applied), C19 and C21:** `up()`'s socket check-and-enable (`podman/podman.py:44-48`) becomes `system.enable_now()` (C19). `down()`'s installed-package filter (`:59-63`) moves into `apt_purge` (C21, optional). See Step 1.5 and Appendix C.
+
 ### Step 2.5: kvm (platform_up step 5): libvirt
 
 **Files:**
@@ -695,6 +738,8 @@ Phase 2 turns a plain Ubuntu 24.04 host into a base that the platform services a
 - (sudo) `sudo virsh -c qemu:///system list --all`: empty until Phase 6, then fe-1, tun-1 and be-1.
 
 **Watch out:** `remove_lab_vms` hides every error. If the `LAB_*` values drift from the Terraform names, destroy leaves those objects defined and prints nothing. The `teardown` command removes the VMs through Terraform (Step 12.1), not through this function.
+
+> **Marked change (not applied), C19:** The socket check-and-enable (`host/kvm.py:20-24`) becomes `system.enable_now()`. See Step 1.5 and Appendix C.
 
 ### Step 2.6: vmfw (platform_up step 6): VM firewall
 
@@ -846,7 +891,7 @@ The two tables see the same traffic at different layers:
 - `ansible-galaxy collection list cloud.terraform -p /usr/share/ansible/collections`
 
 **Watch out:**
-- `write_file` replaces a binary in place: touch, chmod, then write (`lib/system.py:57-65`). Bumping a version while a job is running that binary can fail with "Text file busy".
+- `write_file` replaces a binary in place: touch, chmod, then write (`lib/system.py:57-65`). Bumping a version while a job is running that binary can fail with "Text file busy". Marked as C18 (Step 1.5).
 - `cloud.terraform` is pinned by version only, while the three binaries are pinned by sha256. `ansible-core` is whatever version Ubuntu 24.04 ships.
 
 ## Phase 3: Host services
@@ -907,6 +952,61 @@ Phase 3 starts the platform services that everything later talks to. It brings u
 
 **Watch out:** The containers are rootful. A plain `podman ps` as the operator looks at a separate rootless store and shows nothing.
 
+**Watch out (uids):** There is no user namespace (`uid_map` is `0 0 4294967295` in every container), so a container's uid is the same number on the host. Each image's author chose it; the lab sets no `user:`. Live on 2026-11-27:
+
+| Container | Host uid | Same uid on the host |
+|---|---|---|
+| traefik, alloy | 0 | root |
+| gitea | 1000 | the operator (`user`), and every process of the operator's session |
+| vault | 100 (gid 1000) | `dhcpcd`, which runs nothing (cosmetic) |
+| prometheus | 65534 | `nobody`, unused by other processes |
+| grafana | 472 (gid 0) | none, but inside Ubuntu's dynamic system range (100-999) |
+| loki, coredns, squid | 10001, 65532, 584792 | none (chosen high by the image authors) |
+
+Because Gitea runs as uid 1000, any process of the operator can stop it and read `/proc/<pid>/root/etc/gitea/app.ini` and `gitea.db` without sudo (tested). `cap_drop: [ALL]` leaves Traefik and Alloy at uid 0, and uid 0 still owns every root-owned file. Alloy can read `/var/lib/lab/vault-init.json` through its `/` mount. This is M2 of the 2026-11-25 senior review.
+
+Alloy is the most serious of the three (found 2026-11-27, inferred, not yet confirmed as root). `/:/host/root:ro` is a recursive bind: the host's sub-mounts come with it, and 63 of them are `rw` (`awk '{print $5, $6}' /proc/$(pgrep -x alloy)/mountinfo`), `/host/root/run` among them. The host's `/run` holds sockets that trust uid 0: `/run/podman/podman.sock` (in `drwx------ root` `/run/podman`), `/run/systemd/private` (`srwx------ root`), `/run/dbus/system_bus_socket` (`srw-rw-rw-`, D-Bus trusts uid 0) and `/run/libvirt/libvirt-sock` (`root:libvirt`). Owner permissions apply to uid 0 without any capability, and `ro` does not block `connect()` on a socket. So a compromised Alloy can probably drive the rootful Podman API or systemd, which is host root. The senior review's "nothing mounts the Podman socket into a container" holds only for explicit mounts, and MV-2 rated Alloy low on file reads alone. Not tested: whether AppArmor `containers-default` allows the connect. Safe check (lists only, never connect): `sudo podman exec alloy ls -l /host/root/run/podman/podman.sock /host/root/run/systemd/private`.
+
+> **Marked change (not applied), C14:** Run Traefik, Gitea and Alloy as dedicated host system accounts `lab-traefik`, `lab-gitea` and `lab-alloy`. The other services keep their image uids, which collide with nothing that matters.
+>
+> 1. New host step `host/accounts.py`, called in `platform_up` before `pki.up()` (pki chowns keys to these accounts), and in `platform_down` after `pki.down()` and the service removals:
+>
+>    ```python
+>    ACCOUNTS = ["lab-traefik", "lab-gitea", "lab-alloy"]
+>
+>    def ids(name: str) -> tuple[int, int]:
+>        entry = pwd.getpwnam(name)
+>        return entry.pw_uid, entry.pw_gid
+>
+>    def up() -> None:
+>        for name in ACCOUNTS:
+>            try:
+>                pwd.getpwnam(name)
+>            except KeyError:
+>                subprocess.run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+>                                "--shell", "/usr/sbin/nologin", name], check=True)
+>
+>    def down() -> None:
+>        for name in ACCOUNTS:
+>            subprocess.run(["userdel", name], check=False)
+>    ```
+>
+>    `useradd --system` picks a free uid below 1000 that no package or human account will get later. The code always looks the number up by name, so it may differ between hosts.
+>
+> 2. Each compose file takes the numbers as variables, for example `user: "${TRAEFIK_UID:?}:${TRAEFIK_GID:?}"`. `:?` makes compose refuse to start rather than fall back to root. The service module builds them with `accounts.ids()` and passes `env=` to `compose()` on **both** `up` and `down`, because compose resolves `${...}` on every command.
+> 3. Alloy also gets `group_add: ["${JOURNAL_GID:?}"]` (`grp.getgrnam("systemd-journal").gr_gid`, 999 on this host) to keep reading the journal. Host group membership does not carry into a container; only `group_add` does.
+> 4. `CERTS` names the owner: the `gateway` row becomes `"lab-traefik"` instead of `(0, 0)`, resolved with `accounts.ids()`; `vault` keeps `(100, 1000)`, the image's number. In `lib/pki.py:38`, a key with the wrong owner is chowned instead of re-issued (`if key.stat().st_uid != uid: os.chown(key, uid, gid)`, then `continue`). Otherwise the change of owner would re-issue `gateway`, set `certs_changed` and recreate Vault and Traefik.
+> 5. Existing data moves once, before `compose up`, idempotently: `chown -R --from=1000:1000 <uid>:<gid>` on the mountpoints of `lab-gitea_gitea-data` and `lab-gitea_gitea-config` (`podman volume inspect --format '{{.Mountpoint}}'`), and `--from=0:0` on Alloy's `alloy-data`. Traefik has no data.
+>
+> `/home/user` being 0750 does not block the bind mounts: Podman (root) sets them up, and inside the container only the mounted file's own mode counts (the Traefik dynamic files are 0664).
+>
+> Roll out one service per `update`, in this order (priority set 2026-11-27, see Appendix C):
+> - Alloy first: it closes the probable host-root path through `/run` above. Its smallest form needs only `accounts.py`, the compose `user:`/`group_add` and `monitoring.py` env; no `pki.py` change, because everything it mounts is world-readable (`ca.pem` 644, `host.alloy` 664, `/etc/machine-id` 444). `alloy-data` is only a write-ahead buffer: delete the volume instead of chowning it. Check that `{instance="host"}` logs reach Loki and `up{instance="host"}` is 1 (a few node metrics that need root may disappear), and that `ls /host/root/run/podman/` inside it now fails.
+> - Traefik second: no data, but needs the `pki.py` change in item 4 (`gateway-key.pem` is 600 root). Check that `ps -o user= -C traefik` prints `lab-traefik`, that the four names still answer on 443, and that Flux still pulls.
+> - Gitea last and optional: the riskiest (two volumes, an image built for uid 1000). If time is short, leave it in Known limitations (C16). Otherwise export both volumes first (`sudo podman volume export ...`), then check a pipeline run, the runner and Flux; as the operator, `/proc/<pid>/root/etc/gitea/app.ini` must now be unreadable.
+>
+> Rolling back needs the reverse chown (`--from=<uid>:<gid>`), or the export. docker-compose drops Podman's `:U` mount option (verified with `docker-compose config`), so `userns_mode: auto` is not the simpler route here (CoreDNS could not bind :53 and Alloy could not read the journal under it). A second, optional Alloy fix is dropping `/:/host/root` (some filesystem metrics are lost). The longer-term options (rootful Quadlet with `UserNS=auto`, Alloy as a native systemd service) are in C16. `platform_up` grows to 17 steps (Step 0.1 table, R5). See Appendix C.
+
 ### Step 3.1: CoreDNS (platform_up step 8)
 
 **Files:**
@@ -941,7 +1041,16 @@ Phase 3 starts the platform services that everything later talks to. It brings u
 - `dig @10.250.0.1 example.com | grep status:` shows `REFUSED`.
 - `resolvectl query grafana.lab.test` answers 10.250.0.1 through link `mgmtbr1`.
 
-**Watch out:** The list of names is copied by hand: Corefile, the `gateway` SANs, Traefik's rules, and the client URLs (Steps 3.3, 3.8, 3.10, 10.1). `k3s.lab.test` has no consumer anywhere in the repo. `HOST_IP` is read live on each run. After a LAN IP change, CoreDNS binds an address that is gone, and `app.lab.test` points at the old IP, until the next `update`. `down()` needs a default route, because `detect_network()` raises `IndexError` without one (`host/preflight.py:23`).
+**Watch out:** The list of names is copied by hand: Corefile, the `gateway` SANs, Traefik's rules, and the client URLs (Steps 3.3, 3.8, 3.10, 10.1). `k3s.lab.test` has no consumer anywhere in the repo. `HOST_IP` is read live on each run. After a LAN IP change, CoreDNS binds an address that is gone, and `app.lab.test` points at the old IP, until the next `update`. `down()` needs a default route, because `detect_network()` raises `IndexError` without one (`host/preflight.py:23`). CoreDNS is the only service without `cap_drop`: it keeps Podman's default bounding set (chown, dac_override, setuid, kill and more; `CapBnd 00000000a80425fb`) and uses only `cap_net_bind_service` (`CapEff 0x400`), which its binary gets from a file capability.
+
+> **Marked change (not applied), C15:** In `services/coredns/compose.yaml`, add
+>
+> ```yaml
+>     cap_drop: [ALL]
+>     cap_add: [NET_BIND_SERVICE]   # :53; the binary's file capability needs it in the bounding set
+> ```
+>
+> `cap_drop: [ALL]` alone breaks the bind on :53. Do not add `no-new-privileges`: it stops file capabilities from being granted. Check: `grep -E 'CapBnd|CapEff' /proc/$(pgrep -x coredns)/status` shows `0000000000000400` for both, and `dig +short @10.250.0.1 gitea.lab.test` still answers. Applies with C1 in one `update`. See Appendix C.
 
 ### Step 3.2: Squid (platform_up step 9): the VMs' only way out
 
@@ -1020,7 +1129,29 @@ Phase 3 starts the platform services that everything later talks to. It brings u
 - `ls -ln state/pki/`: `vault-key.pem` is owned by 100:1000, and every `*-key.pem` is mode 0600.
 - `openssl verify -CAfile state/pki/ca.pem state/pki/vault.pem` prints `OK`.
 
-**Watch out:** Every certificate lives 8760h, and nothing checks expiry: after a year, TLS fails everywhere at once. Editing the hosts of a `CERTS` entry does not re-issue it, because only existence and key owner are checked. Delete that leaf's `.pem` to force a new one. `certs_changed` is coarse: a new `app-edge` leaf alone also recreates Vault and Traefik. A new root has knock-on effects. The runner's copy changes, so the cloud-init seed changes, and the next pipeline run replaces every VM (`terraform/compute.tf:65,74-75`). The host Alloy keeps the old CA until it is recreated by hand (Step 3.10). uid 100 is the Vault image's user. On the host that number belongs to some local account (`getent passwd 100`), which can therefore read Vault's TLS key. The CA key stays in `state/pki/` in the working tree. `/state/` is git-ignored (`.gitignore:1`), and only single files (the leaves and `ca.pem`, never the folder or `ca-key.pem`) are mounted for TLS (`services/vault/compose.yaml:17-20`, `services/monitoring/compose.yaml:72`). The one exception is the host Alloy, which mounts the whole host root read-only for its node exporter (`/:/host/root:ro`, `services/monitoring/compose.yaml:68`), so the checkout, `state/pki/` included, is visible inside that container.
+**Watch out:** Every certificate lives 8760h, and nothing checks expiry: after a year, TLS fails everywhere at once. Editing the hosts of a `CERTS` entry does not re-issue it, because only existence and key owner are checked. Delete that leaf's `.pem` to force a new one. `certs_changed` is coarse: a new `app-edge` leaf alone also recreates Vault and Traefik. A new root has knock-on effects. The runner's copy changes, so the cloud-init seed changes, and the next pipeline run replaces every VM (`terraform/compute.tf:65,74-75`). The host Alloy keeps the old CA until it is recreated by hand (Step 3.10). uid 100 is the Vault image's user. On the host that number belongs to some local account (`getent passwd 100`), which can therefore read Vault's TLS key (here `dhcpcd`, which runs nothing). C14 (Step 3.0) makes the `gateway` key's owner `lab-traefik` and turns a wrong key owner into a chown instead of a re-issue. The CA key stays in `state/pki/` in the working tree. `/state/` is git-ignored (`.gitignore:1`), and only single files (the leaves and `ca.pem`, never the folder or `ca-key.pem`) are mounted for TLS (`services/vault/compose.yaml:17-20`, `services/monitoring/compose.yaml:72`). The one exception is the host Alloy, which mounts the whole host root read-only for its node exporter (`/:/host/root:ro`, `services/monitoring/compose.yaml:68`), so the checkout, `state/pki/` included, is visible inside that container.
+
+**Watch out (a run that dies between steps):** `certs_changed` is edge-triggered. It says "this run issued something", not "the running containers match the files". Suppose a run dies after `pki.up()` issued a leaf but before `vault.up()` or `traefik.up()` recreated its container. The next run gets False, and that container keeps serving the old certificate. A re-issued leaf from the same CA still verifies, so the rotation silently does not happen. After a new root, Traefik serves a leaf from the old CA, and TLS fails for everything behind it (runner, Flux, log and metric pushes, Grafana) until the container is recreated or restarted.
+
+> **Marked change (not applied), C12:** Make the recreate level-triggered, with the pattern `monitoring.up` already uses for its config folders (`conf_hash`, `services/monitoring/monitoring.py:22-26,57`). Pass a hash of the certificate files each container mounts as a compose variable. Compose then recreates any container whose files changed, whichever run issued them:
+>
+> ```python
+> # lib/pki.py
+> def cert_hash(*names: str) -> str:
+>     """sha256 over the named state/pki/ files; a re-issued certificate changes it."""
+>     return hashlib.sha256(b"".join((config.PKI_DIR / name).read_bytes() for name in names)).hexdigest()
+>
+> # services/traefik/traefik.py (vault.py the same, with "vault.pem", "ca.pem")
+> compose("traefik", "up", "-d", env={"CERT_HASH": pki.cert_hash("gateway.pem")})
+> ```
+>
+> ```yaml
+> # services/traefik/compose.yaml (new environment block) and services/vault/compose.yaml (existing one)
+>     environment:
+>       CERT_HASH: ${CERT_HASH:-}
+> ```
+>
+> Then `pki.up()` returns nothing, `vault.up()` and `traefik.up()` take no argument, and both `--force-recreate` flags go (`main.py:41-43`, `services/vault/vault.py:228-229`, `services/traefik/traefik.py:14`). The only value passed between `platform_up` steps disappears. It also removes the coarseness above: a new `app-edge` leaf no longer recreates Vault and Traefik. A key is never re-issued without its certificate, so hashing the certificates is enough. A recreated Vault starts sealed, which `vault.up` already handles by unsealing every run. Giving the host Alloy the hash of `ca.pem` the same way closes the gap in Step 3.10. See Appendix C.
 
 ### Step 3.4: Vault server (platform_up step 11, part 1)
 
@@ -1258,7 +1389,7 @@ Every router (all on entrypoint `websecure`, TLS with the `gateway` certificate)
 - `ssh fe-1 "curl -s -o /dev/null -w '%{http_code}\n' https://prometheus.lab.test/-/ready"` prints `403`: fe-1 is not `host-only`.
 - `ssh fe-1 "curl -s -o /dev/null -w '%{http_code}\n' -X POST https://prometheus.lab.test/api/v1/write"` prints a 4xx from Prometheus itself (the body is empty), not 403: the push router let fe-1 through.
 
-**Watch out:** The comment on `gitea-flux` says Flux "may only pull" (`gitea.yml:3`). The path prefix also matches git's push endpoint. Read-only is enforced by the Flux token's scope `read:repository` (`services/gitea/gitea.py:145`), not by the route. `host-only` depends on Podman not masquerading host traffic. If that ever changes, every bootstrap step after this one gets 403. A new service behind Traefik needs four hand edits: a Corefile entry, a `gateway` SAN (plus deleting `gateway.pem`, because a SAN edit is not re-issued), a dynamic file, and the client URL.
+**Watch out:** The comment on `gitea-flux` says Flux "may only pull" (`gitea.yml:3`). The path prefix also matches git's push endpoint. Read-only is enforced by the Flux token's scope `read:repository` (`services/gitea/gitea.py:145`), not by the route. `host-only` depends on Podman not masquerading host traffic. If that ever changes, every bootstrap step after this one gets 403. A new service behind Traefik needs four hand edits: a Corefile entry, a `gateway` SAN (plus deleting `gateway.pem`, because a SAN edit is not re-issued), a dynamic file, and the client URL. The image sets no `USER`, so Traefik runs as host root (uid 0, no capabilities). It needs no root: it listens on 8443 inside the container. C14 (Step 3.0) runs it as `lab-traefik`.
 
 > **Marked change (not applied), C9:** The `gitea-flux` router comment (`services/traefik/dynamic/gitea.yml:3`) says Flux "may only pull". The route admits any request under `/lab/lab.git/` from be-1; pull-only comes from the token's `read:repository` scope (Step 4.4). Reword the comment. See Appendix C.
 
@@ -1310,6 +1441,8 @@ Every router (all on entrypoint `websecure`, TLS with the `gateway` certificate)
 
 > **Marked change (not applied), C5:** Declare `lab-backend` as `external: true` in `services/monitoring/compose.yaml:81-83`, as `services/gitea/compose.yaml:28-31` does, so Traefik's project is its only owner. See Appendix C.
 
+> **Marked change (not applied), C17 (optional):** Add `mem_limit` to `prometheus`, `loki` and `grafana` in `services/monitoring/compose.yaml`, well above what they use (resident 83, 106 and 262 MB on 2026-11-27), so a limit only stops a runaway and never OOM-kills normal work: `mem_limit: 1g` each. Today every container has `memory.max = max`; `pids.max` is already 2048 (Podman's default), so `pids_limit` adds nothing. Check: `cat /sys/fs/cgroup$(awk -F:: '{print $2}' /proc/$(pgrep -x loki)/cgroup)/memory.max` prints `1073741824`. Part of the second review's 8a item 4. See Appendix C.
+
 ### Step 3.10: Host Alloy and the monitoring lifecycle (platform_up step 14, part 2)
 
 **Files:**
@@ -1354,7 +1487,7 @@ Every router (all on entrypoint `websecure`, TLS with the `gateway` certificate)
 - `curl -s --cacert state/pki/ca.pem https://loki.lab.test/loki/api/v1/label/instance/values | jq -c .data` includes `"host"`: the journal arrives.
 - (sudo) Grafana login, from the repo root (prints the password): `sudo python3 -B -c 'from services.vault import vault; print(vault.vault_api("GET", "kv/data/lab/bootstrap/grafana-admin", token=vault.login())["data"]["data"]["password"])'`; the user is `labadmin`.
 
-**Watch out:** The host Alloy bind-mounts `state/pki/ca.pem` as a single file. A new root CA is a new file, and nothing recreates Alloy: its hash covers only `files/alloy`, and `monitoring.up` gets no `certs_changed`. After a CA rebuild it keeps the old CA and its pushes fail until it is recreated by hand. Grafana applies the admin env only to a new database. Changing or deleting the KV entry later does not change the running admin password. `wait_ready` retries only `URLError`. A connection reset raised while reading the response is a plain `OSError`, and it ends the run instead of being retried.
+**Watch out:** The host Alloy bind-mounts `state/pki/ca.pem` as a single file. A new root CA is a new file, and nothing recreates Alloy: its hash covers only `files/alloy`, and `monitoring.up` gets no `certs_changed`. After a CA rebuild it keeps the old CA and its pushes fail until it is recreated by hand. C12 (Step 3.3) would cover this with a hash of `ca.pem`. Alloy runs as host root (uid 0) with `/` mounted, so it can read every root-owned 0600 file outside `/home/user`, `/var/lib/lab/vault-init.json` included. Through the same mount it probably reaches the host's `/run` sockets (Podman API, systemd, D-Bus) as uid 0, which is host root (Step 3.0, Watch out (uids)). C14 (Step 3.0) runs it as `lab-alloy` with the journal group, first in its rollout. Grafana applies the admin env only to a new database. Changing or deleting the KV entry later does not change the running admin password. `wait_ready` retries only `URLError`. A connection reset raised while reading the response is a plain `OSError`, and it ends the run instead of being retried.
 
 ## Phase 4: CI platform
 
@@ -1425,6 +1558,7 @@ Phase 4 builds the CI platform the pipeline runs on: a Gitea server, the credent
 **Watch out:**
 - Values copied by hand: `GITEA_URL` = the runner's `INSTANCE` (`services/gitea/runner/config/config.py:23`). The repo path = the `gitea-flux` `PathPrefix` = `flux-sync.yaml:9`. `GITEA_FLUX_KV` = `.gitea/workflows/ansible.yml:27`.
 - Gitea answers the host only because the host's packets to 10.250.0.1 carry source 10.250.0.1, which passes `host-only` (Step 3.8). Any request from another address gets a 403 from Traefik, except be-1 (10.250.0.112) on paths under `/lab/lab.git/` (router `gitea-flux`, middleware `flux-and-host`).
+- The rootless image runs as uid 1000, which on the host is the operator. Any process of the operator can stop Gitea and read `app.ini` and `gitea.db` through `/proc/<pid>/root` without sudo (tested 2026-11-27). C14 (Step 3.0) runs it as `lab-gitea` and moves its two volumes over once.
 
 ### Step 4.2: API client and admin (platform_up step 13, part 2)
 
@@ -1578,6 +1712,7 @@ Phase 4 builds the CI platform the pipeline runs on: a Gitea server, the credent
 **Watch out:**
 - If you delete `~/.ssh/lab_operator`, the next run creates a new key. `ssh.pub` then changes, and the next Terraform apply rebuilds every VM (Step 6.7).
 - The aliases skip host-key checks on purpose. That is acceptable only because `mgmtbr1` is a host-only bridge.
+- Exam build: Appendix D8 drops this module but keeps the access (your existing key next to the pipeline key), with the list of what goes and the one line that changes in `runner.ensure_ssh_key`.
 
 ### Step 4.7: Runner definitions (platform_up step 16, part 1)
 
@@ -1654,7 +1789,7 @@ Phase 4 builds the CI platform the pipeline runs on: a Gitea server, the credent
 - `cmp state/pki/ca.pem /etc/lab-runner/ca.pem && echo same`; `ls -ld /var/lib/lab/runner` shows `drwx------ root root`.
 
 **Watch out:**
-- A `VERSION` bump is ignored, because any existing binary counts as installed (`:31-33`). Even with a version check, `write_file` writes in place, which fails with "Text file busy" while the daemon runs the binary. A real upgrade needs a temp file and a rename, or a stop first.
+- A `VERSION` bump is ignored, because any existing binary counts as installed (`:31-33`). Even with a version check, `write_file` writes in place, which fails with "Text file busy" while the daemon runs the binary. A real upgrade needs a temp file and a rename, or a stop first. Both parts are marked as C18 (Step 1.5).
 - The first install needs internet access to gitea.com.
 
 ### Step 4.9: Runner: Terraform inputs (platform_up step 16, part 3)
@@ -1715,6 +1850,7 @@ Phase 4 builds the CI platform the pipeline runs on: a Gitea server, the credent
 
 **Watch out:**
 - If you delete `.runner` by hand, the next run registers again but does not set `changed`. A daemon that is already active keeps its old identity until it restarts.
+- A restart while a pipeline job runs kills that job: systemd stops the whole service cgroup, the job's terraform or ansible included. Only an `update` started after a detached or timed-out wait can do this (Step 5.3, C13).
 - `runner.up` touches neither libvirt nor the toolchain. Those are needed by the jobs (Phase 5 onward), not by the runner itself.
 - Jobs run as root on the host. Any commit that reaches Gitea's `main` runs with root rights.
 
@@ -1815,7 +1951,7 @@ Phase 5 hands the committed tree to the pipeline and follows it. It runs as the 
 |---|---|---|---|---|
 | 1 | `follow_run(creds: dict, run_id: int) -> None` | `GET actions/runs/<id>` and log `run #N started; waiting for it to finish: <html_url>` (`:247-249`). Poll every 10 s until `status == "completed"`. After `RUN_TIMEOUT` (70 min) it logs "run #N timed out; is lab-runner running?" and exits 1 (`:250-256`). Then list `/jobs` and log `name: conclusion` for each job. For each `failure`, fetch `actions/jobs/<id>/logs` (raw) and print the last 30 lines to stderr, indented. An `OSError` while fetching gives `(log not available)` (`:258-267`). Exits 1 unless the run's conclusion is `success`; otherwise logs `run #N succeeded` (`:269-272`) | `cmd_up`, `cmd_update`, `cmd_teardown` -> `gitea_api` | Read only |
 
-**Why here:** This is the last thing a command does. `main()` holds `state/run.lock` for the whole wait (Step 1.2), so no second `bootstrap.sh` can start while a run is followed.
+**Why here:** This is the last thing a command does. `main()` holds `state/run.lock` for the whole wait (Step 1.2), so no second `bootstrap.sh` can start while a run is followed. That holds only while it is followed (see Watch out).
 
 **How it connects:**
 - It follows the run id from Step 5.2. The poll and timeout values are from Step 4.1. The per-job limit (1 h) is in the runner config (Step 4.7).
@@ -1831,6 +1967,52 @@ Phase 5 hands the committed tree to the pipeline and follows it. It runs as the 
 - 70 min for the whole run against up to 1 h per job, four jobs in a row. A slow but healthy first build can make bootstrap exit 1 while the run continues on the runner. A retried `update` then queues behind it in `lab-deploy`.
 - Every poll is a fresh HTTPS call with a 10 s timeout. A network error during the wait raises out of `follow_run` (`update failed: ...`), and the run still continues.
 - Any conclusion other than `success` exits 1, including `cancelled`. Jobs skipped after a failure are listed as `skipped`.
+- Ctrl-C during the wait ends only the watching. `main()` logs `[x] update interrupted`, exits 130 and releases the lock, and the run continues on lab-runner. The message reads as if the update stopped. A second Ctrl-C does nothing more, because the process is already gone.
+- After a Ctrl-C or a timeout, the lock no longer covers the pipeline. A new `update` runs `platform_up` under the live job. A changed runner binary, config or unit restarts `lab-runner.service` (`services/gitea/runner/runner.py:96-97`), and systemd stops the whole service cgroup, the job's terraform or ansible included (SIGTERM, then SIGKILL after `TimeoutStopSec=60`). A changed `squid.conf` recreates Squid in the middle of the VMs' apt. `lab-deploy` orders runs against runs only, not host steps against a run.
+
+> **Marked change (not applied), C13:** Treat Ctrl-C during the wait as "detach", and refuse to start on top of an unfinished run.
+>
+> 1. In `follow_run`, wrap the poll loop (`services/gitea/gitea.py:251-256`):
+>
+>    ```python
+>    try:
+>        while run["status"] != "completed":
+>            ...                                   # the existing poll loop
+>    except KeyboardInterrupt:
+>        log.warning("stopped following run #%s; it keeps running on lab-runner: %s", run["run_number"], run["html_url"])
+>        log.warning("to stop it, cancel it in Gitea; the next update refuses to start until it finishes")
+>        sys.exit(130)
+>    ```
+>
+>    `SystemExit` passes `main()`'s handler (Step 1.2), so the misleading `[x] update interrupted` line goes, and the exit code stays 130.
+>
+> 2. In `cmd_update` and `cmd_teardown`, right after the marker gate and before the commit and `platform_up` (`main.py:85,95`):
+>
+>    ```python
+>    # services/gitea/gitea.py
+>    def unfinished_run(creds: dict) -> dict | None:
+>        """The newest deploy or teardown run that has not completed, or None."""
+>        runs = gitea_api(creds, "GET", f"repos/{config.GITEA_ORG}/{config.GITEA_REPO}/actions/runs?limit=10")
+>        return next((r for r in runs.get("workflow_runs", []) if r["status"] != "completed"), None)
+>
+>    # main.py
+>    def refuse_if_run_unfinished() -> None:
+>        try:
+>            run = gitea.unfinished_run(gitea.gitea_admin(vault.login()))
+>        except OSError:  # Vault sealed or down, Gitea down (after a reboot): no job can make progress
+>            return
+>        if run:
+>            log.error("run #%s is still %s: %s; wait for it, or cancel it there", run["run_number"], run["status"], run["html_url"])
+>            sys.exit(1)
+>    ```
+>
+>    `OSError` covers a sealed Vault (`HTTPError` 503), a container that does not answer (`URLError`) and a missing `approle.json`. Only `deploy.yml` and `teardown.yml` start runs, so any unfinished run is one of them.
+>
+> What C13 leaves out, on purpose:
+> - It does not count only running time in the timeout. With part 2, `bootstrap.sh` never queues its run behind another one, and resetting the deadline while queued would hide a stopped runner, which the timeout exists to catch.
+> - It never cancels on Ctrl-C, not even on a second one. A cancel during `terraform apply` or a play leaves half-built VMs. Cancelling stays a deliberate act: Gitea's Cancel button, or `POST repos/lab/lab/actions/runs/{run}/cancel` (present in this Gitea 28.3.0's API).
+>
+> See Appendix C.
 
 ### Step 5.4: deploy.yml and runner pickup
 
@@ -1957,6 +2139,8 @@ Phase 5 hands the committed tree to the pipeline and follows it. It runs as the 
 - The runtime pitfalls (no login or CSRF protection, an empty image tag when the role runs outside the pipeline) are in Steps 9.1 and 9.2.
 
 ## Phase 6: Terraform
+
+> **>>> STUDY: LEFT OFF HERE (2026-11-28) <<<** Phase 6 presented; its security pass and simplification check are in Appendix D10. Not reviewed yet. Next: review D10, then Phase 7.
 
 Phase 6 turns the host into a small private cloud: one storage pool with an Ubuntu base image, four libvirt networks, and three KVM guests (fe-1, tun-1, be-1) with fixed addresses, the lab's SSH keys and the lab CA written in at first boot. It runs as the third job of every deploy run. `deploy.yml` job `terraform` (`needs: image`, `.gitea/workflows/deploy.yml:18-20`) calls `terraform.yml` job `apply`, which the host runner executes directly on the host as root. Terraform keeps its state in a local file in `/var/lib/lab/tfstate`. When the phase ends, the three VMs are running and cloud-init is doing (or has done) its first-boot work. They answer SSH over `mgmtbr1` at 10.250.0.110-112 with the pipeline key or the operator key. They have no tunnels, no clock or apt settings and no software beyond the cloud image. The Terraform state also holds three `ansible_host` rows that tell Ansible (Phase 7) which VM is which.
 
@@ -3524,7 +3708,7 @@ Phase 12 covers everything that happens to a built lab after its first green run
 - The operator key survives, so the next `up` reuses it. The VMs then get the same operator key line, while the pipeline key is new, because Vault was wiped (Steps 3.7, 4.6).
 - After `destroy`, `up` starts from scratch: new CA, new Vault, new Gitea repo (the full local history is pushed again), new runner registration (Step 1.7).
 
-**Re-run and removal:** Every `down()` is guarded or tolerant: `missing_ok` unlinks, `ignore_errors` rmtrees, `nft destroy` (no error if absent), `shutil.which` checks, `podman.check()`, the installed-package filter in `podman.down`, and `virsh` errors ignored. `apt-get purge` of a package that is known but not installed succeeds. So `destroy` on a fresh host, or a second `destroy`, runs to the end.
+**Re-run and removal:** Every `down()` is guarded or tolerant: `missing_ok` unlinks, `ignore_errors` rmtrees, `nft destroy` (no error if absent), `shutil.which` checks, `podman.check()`, the installed-package filter in `podman.down` (C21 would move it into `apt_purge`), and `virsh` errors ignored. `apt-get purge` of a package that is known but not installed succeeds. So `destroy` on a fresh host, or a second `destroy`, runs to the end.
 
 **Check it yourself:**
 - `ls state/` shows only `bootstrap.log` and `run.lock`, and `ls /var/lib/lab` fails with "No such file or directory".
@@ -3823,14 +4007,14 @@ One line per decision. The sources are the roadmap, the B09 and B10 tables and t
 
 ## Appendix C: Pending changes (marked, not applied)
 
-These changes came out of the 2026-11-26 review of the code against this walkthrough. Each was checked against the code by an independent verifier and judged small and low-risk. **None is applied**: the code at `0af7956` still behaves as the steps above describe. Each change is also marked in its step as `Marked change (not applied), C<n>`. When one is applied, update the step's text and delete its marker and its row here.
+These changes came out of the 2026-11-26 review of the code against this walkthrough. Each was checked against the code by an independent verifier and judged small and low-risk. **None is applied**: the code at `0af7956` still behaves as the steps above describe. Each change is also marked in its step as `Marked change (not applied), C<n>`. When one is applied, update the step's text and delete its marker and its row here. C12-C21 were added later from the study sessions (C12-C17 on 2026-11-27, C18-C21 on 2026-11-28) and were not re-checked by the independent verifier.
 
 | ID | Change | Files | Why | Marked in |
 |---|---|---|---|---|
 | C1 | Add `-n` to both `dstdomain` ACLs; add a probe that expects `http://195.154.246.97/` to be blocked from fe-1 | `services/squid/conf/squid.conf:7,9` | Without `-n`, a request to a bare IP matches through the IP's reverse-DNS name, which whoever owns the IP controls: a way around the egress allowlist (reproduced from fe-1) | Step 3.2 |
 | C2 | Make the pipeline policy read-only: `capabilities = ["read"]`; drop the WireGuard-keys comment | `services/vault/policies/lab-pipeline.hcl:5-8` | The pipeline only reads; today a job could overwrite the SSH key, Flux token, app-edge certificate or database password | Step 3.6 |
 | C3 | Replace `senior/` with `/review/` | `.gitignore:5` | `senior/` does not exist; `review/` is ignored only by the local `.git/info/exclude`, so a fresh clone would commit and push review notes | Step 1.7 |
-| C4 | Replace `ensure_python`'s apt fallback with check-and-die; drop `log()`, `QUIET`, `PYTHON_PKG` | `bootstrap.sh:5-9,23-47` | The fallback cannot change `/usr/bin/python3` (owned by `python3-minimal`), so it is dead code | Step 1.1 |
+| C4 | Replace `ensure_python` and its apt fallback with an Ubuntu 24.04 check from `/etc/os-release` (`ensure_ubuntu_2404`); drop `check_python_version`, `log()`, `QUIET`, `PYTHON_PKG`, `PYTHON`. Revised 2026-11-26; the first version only replaced the fallback with a Python check-and-die | `bootstrap.sh:5-9,19-50` | The fallback cannot change `/usr/bin/python3` (owned by `python3-minimal`), so it is dead code. The Python check cannot fail on 24.04. The assumption nothing checks is the OS: the podman repo is pinned to `xUbuntu_24.04`, a 26.04 upgrade passes the Python check, and preflight checks only `/dev/kvm` | Step 1.1 (also noted in Step 2.1) |
 | C5 | Declare `lab-backend` with `external: true` | `services/monitoring/compose.yaml:81-83` | Traefik's project owns the network; Gitea already declares it external | Step 3.9 |
 | C6 | Fetch the alvistack key only when the keyring is missing; write it with `system.write_file` | `podman/podman.py:14-20` | Every run downloads the key, so every `update` needs the openSUSE mirror | Step 2.4 |
 | C7 | Remove the `lab-runner` user migration: `OLD_USER`, the `chown` in `ensure_home`, the `userdel` in `down` | `services/gitea/runner/config/config.py:12`, `services/gitea/runner/runner.py:22-26,123-128` | Leftover from before the runner ran as root; the host has been rebuilt since | Step 4.7 |
@@ -3838,6 +4022,31 @@ These changes came out of the 2026-11-26 review of the code against this walkthr
 | C9 | Fix misleading comments: `platform_up` docstring; one renderer name; `gitea-flux` "pull only"; `compute.tf` "bootstrap up" -> "bootstrap update"; why `TMPDIR` is the tfstate folder | `main.py:31`, `host/network.py:70,76`, `host/config/config.py:11`, `services/traefik/dynamic/gitea.yml:3`, `terraform/compute.tf:98`, `.gitea/workflows/terraform.yml:9-10`, `.gitea/workflows/teardown.yml:15-16` | The comments disagree with what the code does | Steps 1.2, 2.2, 3.8, 6.1, 6.7 |
 | C10 | Remove or update code comments that cite section ids of the previous version of this file | `services/squid/conf/squid.conf:1` (B08.1), `ansible/roles/fluxcd/tasks/main.yml:28` (B09.4), `ansible/roles/fluxcd/files/flux-sync.yaml:29,35,53` (B09.4, B09.8b), `kubernetes/apps/db/kustomization.yaml:9`, `kubernetes/apps/db/networkpolicy.yaml:1` (B09.7) | Those sections no longer exist; `git grep -n -E 'B0[89]\.' -- ':!build-order.md'` lists them | Steps 3.2, 8.2, 8.4 |
 | C11 | Update the stale docs: README usage and layout lines, the HLD gaps, the two LLD pages (or delete the LLD pages) | `README.md`, `docs/diagram/hld/overall-architecture.md`, `docs/diagram/lld/**` | They describe an older build (Step 0.1 Watch out, Appendix B) | Step 0.1, Appendix B |
+| C12 | Replace the `certs_changed` flag with a hash of each container's mounted certificate files, passed to compose as `CERT_HASH` (as `monitoring.up` does with `conf_hash`). `pki.up()` returns nothing, and both `--force-recreate` flags go. Optionally, host Alloy gets the same for `ca.pem`. Added 2026-11-27 from the study (Step 1.2); checked against the code, but not by the independent verifier | `lib/pki.py:17-18`, `main.py:41-43`, `services/vault/vault.py:222,228-229`, `services/traefik/traefik.py:12-14`, `services/vault/compose.yaml:12`, `services/traefik/compose.yaml`; optional `services/monitoring/monitoring.py:57`, `services/monitoring/compose.yaml:61-62` | The flag is edge-triggered. A run that dies between `pki.up()` and `vault.up()` or `traefik.up()` leaves that container on the old certificate, and the next run gets False. After a new root, TLS fails for everything behind Traefik until it is recreated | Step 3.3 (also Steps 1.2, 3.10) |
+| C13 | Ctrl-C during `follow_run` detaches: log the run URL and how to stop it, then `sys.exit(130)` instead of `[x] update interrupted`. Add `gitea.unfinished_run()` and a guard in `cmd_update` and `cmd_teardown` that refuses to start while a run is unfinished; it skips itself when Vault or Gitea does not answer. Never cancel on Ctrl-C; no queue-free timeout (it would hide a stopped runner). Added 2026-11-27 from the study (Step 1.2, Q5); checked against the code and the live Gitea API spec, but not by the independent verifier | `services/gitea/gitea.py:245-256`, `main.py:81-98` | After a Ctrl-C the message reads as if the update stopped, while the run goes on. The lock is released, so a new `update` runs `platform_up` under the live job. A changed runner binary, config or unit restarts `lab-runner.service` and kills the job (`runner.py:96-97`), and a changed `squid.conf` recreates Squid during the VMs' apt | Step 5.3 (also Steps 1.2, 4.10) |
+| C14 | Run Traefik, Gitea and Alloy as host system accounts `lab-traefik`, `lab-gitea`, `lab-alloy`: new step `host/accounts.py` (before `pki.up`, removed in `platform_down`); `user: "${X_UID:?}:${X_GID:?}"` in compose, passed by each module on `up` and `down`; Alloy `group_add` of `systemd-journal`; the `CERTS` `gateway` owner becomes `lab-traefik`, and a wrong key owner is chowned instead of re-issued; one idempotent `chown -R --from=` of the Gitea and Alloy volumes. Roll out Alloy (probable host-root path through the host's `/run` sockets), then Traefik, then Gitea (optional). Added 2026-11-27 from the study (Step 1.4 deep dive); not verified by the independent verifier, and Gitea under a non-1000 uid is untested | `main.py:30-66`, new `host/accounts.py`, `services/traefik/{compose.yaml,traefik.py}`, `services/gitea/{compose.yaml,gitea.py}`, `services/monitoring/{compose.yaml,monitoring.py}`, `lib/config.py:37`, `lib/pki.py:38` | No user namespace: Gitea runs as uid 1000, the operator, so any operator process can read its secrets and database without sudo. Traefik and Alloy run as uid 0, and Alloy can read `vault-init.json`. The other images use uids that collide with nothing that matters. `userns_mode: auto` is not simpler: docker-compose drops `:U`, CoreDNS could not bind :53 and Alloy could not read the journal | Step 3.0 (also Steps 3.3, 3.8, 3.10, 4.1) |
+| C15 | CoreDNS: `cap_drop: [ALL]` plus `cap_add: [NET_BIND_SERVICE]` | `services/coredns/compose.yaml` | The only container left with Podman's default capability set; it needs only the bind capability for :53 | Step 3.1 |
+| C16 | Add README "Known limitations" (paste the second review's 8b, edit the M2 row to what C14 fixed) and a "Next step" line: rootful Quadlet with `UserNS=auto`, not rootless per-service, Alloy as a native systemd service | `README.md` | Turns everything not done into stated, accepted risks with the production answer; explains why rootless does not fit this design (shared `lab-backend`, source-IP allowlists, ports 443 and 53) | Step 0.1 |
+| C17 | Optional: `mem_limit: 1g` on prometheus, loki and grafana | `services/monitoring/compose.yaml` | Every container has `memory.max = max`; a runaway service can squeeze the VMs. `pids.max` is already 2048 | Step 3.9 |
+| C18 | Make `write_file` atomic (temp file in the same folder, chmod, write, fsync, `os.replace`; re-apply `mode` when the content is equal), and have the runner's `ensure_binary` skip only when `gitea-runner --version` reports `VERSION`. Added 2026-11-28 from the study (Step 1.5); the 2026-11-26 verifier rated it I21 "partly" (latent: it bites only on a version bump) | `lib/system.py:57-65`, `services/gitea/runner/runner.py:29-45` | An in-place write fails with "Text file busy" on a running binary (pipeline jobs run `/usr/local/bin/terraform` on the host; tested on kernel 7.0), leaves a half-written file after a crash, and follows a symlink at `dst`. The runner ignores a `VERSION` bump today | Step 1.5 (also Steps 2.7, 4.8) |
+| C19 | Add `system.enable_now(unit) -> bool` and use it for the three check-and-`enable --now` blocks. Added 2026-11-28 from the study (Step 1.5) | `lib/system.py`, `host/kvm.py:20-24`, `podman/podman.py:44-48`, `host/ntp.py:27-29` | One pattern in one place. ntp checks only `is-active`, so a chrony disabled by hand stays off after a reboot | Step 1.5 (also Steps 2.3, 2.4, 2.5) |
+| C20 | Add a private `_apt(*args)` for the three apt calls. Added 2026-11-28 from the study (Step 1.5) | `lib/system.py:37-49` | One place for `-qq`, the lock timeout, `APT_ENV` and `check=True`, and the place where `APT::Update::Error-Mode=any` would go | Step 1.5 |
+| C21 | Optional: `apt_purge` purges only the packages dpkg still has (keeping `config-files` ones), replacing podman's own filter. Added 2026-11-28 from the study (Step 1.5) | `lib/system.py:46-49`, `podman/podman.py:59-63` | Every `down()` then survives names apt no longer knows. `missing_packages` cannot be reused, because it counts `config-files` as missing | Step 1.5 (also Steps 2.4, 12.2) |
+
+**Priority for the exam rebuild (set 2026-11-27, about 2.5 hours for orders 1-5; orders 6-7 added 2026-11-28, about 50 minutes more):**
+
+| Order | Change | Time | Apply with |
+|---|---|---|---|
+| 1 | C1 Squid `-n` (second review N-1, High, still open) | 15 min | one `update` together with C15 |
+| 2 | C15 CoreDNS capabilities | 5 min | the same `update` as C1 |
+| 3 | C14, Alloy part (probable host-root path) | about 1 h | its own `update` |
+| 4 | C14, Traefik part (with the `pki.py` chown change) | about 45 min | its own `update` |
+| 5 | C16 README Known limitations and Next step | 30 min | any time |
+| 6 | C18 atomic `write_file` and the runner version check | 30 min | an `update` with no pipeline run active |
+| 7 | C19 `enable_now` and C20 `_apt` (one edit of `lib/system.py` plus three callers) | 20 min | the same `update` as C18 |
+| Optional | C14 Gitea part; C17 memory limits; C21 `apt_purge` filter | 1-2 h; 15 min; 15 min | each its own `update` (C21 runs only in `destroy`) |
+
+Not planned: a Quadlet rewrite, rootless Podman, `userns_mode: auto`, `read_only`, `no-new-privileges`. They are C16's "Next step" text, not work.
 
 **Optional, worth knowing (not planned).** Real but latent; none affects the running lab today.
 
@@ -3848,3 +4057,701 @@ These changes came out of the 2026-11-26 review of the code against this walkthr
 | k3s restart handler | `ansible/roles/k3s/handlers/main.yml` (Steps 8.1, 8.7) | The handler is never flushed in the role, so on a fresh build k3s restarts at the end of play 3, after `app_deployed` and right before the frontend play. Add `meta: flush_handlers` before the Ready wait |
 | Flux CLI download | `ansible/roles/fluxcd/tasks/main.yml:3-19` (Step 8.2) | No checksum, and `creates:` ignores a `flux_version` bump, so a bump keeps rendering the old controllers |
 | Duplicate command bodies | `main.py:69-98` (Step 5.1) | `cmd_up` and `cmd_update` differ only in the marker check, and all three commands repeat the Vault login and `gitea_admin` that `gitea.up` already did |
+
+## Appendix D: Exam build notes (from scratch, 10 days)
+
+These notes are for building a lab of the same shape from scratch in the exam: one host, three VPCs with one VM each, a WireGuard hub, and a management network. They keep only what that design needs, plus the biggest security risks. The rest of this document describes the full lab and stays the reference. Where the two differ, this appendix is the simpler choice. Added 2026-11-28 from the study sessions; facts marked "live" were checked on the lab that day.
+
+### D1: Who sets up the networks, and the host firewall
+
+**Who creates what:**
+
+| Piece | Created by | Where in the lab |
+|---|---|---|
+| `site-a`, `site-hub`, `site-c` (the three VPC networks) | Terraform. libvirt *isolated* networks: no `forward` block and no host address, so the host cannot route to or from them | `terraform/network.tf:1-38` |
+| `wan` (the shared underlay, 198.51.100.0/24) | Terraform. libvirt `forward mode='route'` with the host at 198.51.100.1: routed, no NAT (live: `virsh net-dumpxml wan`) | `terraform/network.tf:40-62` |
+| `mgmtbr1` and the host's 10.250.0.1 | **The host bootstrap, not Terraform** (netplan). It must exist before the host services that bind 10.250.0.1 (DNS, NTP, Squid, Vault, Traefik), and those run before the pipeline that runs Terraform | `host/network.py`, `host/files/60-lab-mgmtbr1.yaml` (Step 2.2) |
+| Each VM's three NICs, MACs and tap names (`<vm>-vpc`, `<vm>-wan`, `<vm>-mgmt`) | Terraform. eth2 is attached to the existing bridge `mgmtbr1` | `terraform/compute.tf:146-163` |
+| Each VM's IP addresses, default route (`via 198.51.100.1`) and DNS server (10.250.0.1) | Terraform, through the cloud-init `network-config` (static addresses from the `locals`) | `terraform/compute.tf:3-38`, `terraform/cloud-init/network-config.yaml.tftpl` |
+| The host firewall (nftables) | **The host bootstrap, not Terraform.** The libvirt provider has no firewall resource, and the rules must be loaded before any VM starts | `host/vmfw.py`, `host/files/nftables-vmfw.nft` (Step 2.6) |
+| Routing between the VPCs (WireGuard through tun-1) | Ansible | Phase 7 |
+
+The nft sets copy Terraform's tap names and IP addresses by hand. Keep the copies next to each other, or generate the sets from the same values.
+
+**Do you need host-level nftables rules? Yes.** Nothing in the default setup stops a VM:
+
+| What lets a VM through by default | Evidence (live) | Rule that stops it |
+|---|---|---|
+| The host routes packets | `net.ipv4.ip_forward = 1`: Podman and libvirt turn it on | `inet` forward chain |
+| libvirt's route mode accepts the `wan` traffic | `<forward mode='route'/>` on `wan`; libvirt adds its own accept rules | Your drop: in nftables a drop in any base chain is final, so libvirt's accepts cannot override it |
+| Host services listen on every address | `ss -tln`: sshd `0.0.0.0:22`, aardvark-dns `10.89.0.1:53` and `10.89.1.1:53`, libvirt's dnsmasq `192.168.122.1:53`, CoreDNS on the LAN IP | `inet` input chain: on mgmt, allow only the few services the VMs need, on 10.250.0.1 only |
+| Published container ports are DNAT rules, not listeners | Vault 8200 and Traefik 443 do not appear in `ss`; a VM's packet to them is forwarded, not delivered to input | `inet` forward chain (drop, with one exception for the gateway if the VMs need it) |
+| All three VMs share `mgmtbr1` and `wan` at layer 2 | VM-to-VM frames on one bridge never reach the host's IP layer, so the `inet` table never sees them | `bridge` forward chain |
+| Squid (`acl backend src 10.250.0.112`) and Traefik's allowlists trust source IPs | Without checks a VM can send with another VM's address, or claim it over ARP and complete TCP handshakes as that VM | `bridge` prerouting: anti-spoofing |
+| IPv6 | `net.ipv6.conf.all.forwarding = 0`: the host routes no IPv6 | Nothing extra. The `inet` family covers IPv6 too, in case forwarding is ever turned on |
+
+**Every way out for a VM (egress):** L3 through `wan` (its default route), L3 through mgmt (if it sets 10.250.0.1 as its gateway), and L7 relays on the host (DNS recursion, a proxy). The VPC networks have no host address, so no route. The forward chain closes the L3 paths. The relays are closed by CoreDNS refusing every name outside `lab.test`, by Squid's allowlist with `dstdomain -n`, and by the input chain admitting only those services.
+
+**Minimal ruleset.** It is derived from `host/files/nftables-vmfw.nft` and written as a template. It has not been syntax-checked as a whole: run `sudo nft -c -f vmfw.nft` before loading it.
+
+```nft
+define mgmt_ip = 10.250.0.1
+
+# --- Layer 2: frames between VM taps on one bridge (mgmtbr1, wan) ---
+table bridge vm_l2
+delete table bridge vm_l2
+table bridge vm_l2 {
+    set vm_taps   { type ifname; elements = { "fe-1-wan", "tun-1-wan", "be-1-wan",
+                                              "fe-1-mgmt", "tun-1-mgmt", "be-1-mgmt" } }
+    set mgmt_taps { type ifname; elements = { "fe-1-mgmt", "tun-1-mgmt", "be-1-mgmt" } }
+    set vm_addrs  { type ifname . ipv4_addr; elements = {
+        "fe-1-wan" . 198.51.100.11, "tun-1-wan" . 198.51.100.12, "be-1-wan" . 198.51.100.13,
+        "fe-1-mgmt" . 10.250.0.110, "tun-1-mgmt" . 10.250.0.111, "be-1-mgmt" . 10.250.0.112 } }
+
+    chain prerouting {                         # anti-spoofing; priority -300 runs before bridge conntrack
+        type filter hook prerouting priority -300; policy accept;
+        iifname != @vm_taps return
+        ether type { 8021q, 8021ad } drop      # a VLAN tag would hide ARP from the check below
+        iifname . ip saddr != @vm_addrs drop
+        iifname . arp saddr ip != @vm_addrs drop
+    }
+
+    chain forward {                            # VM <-> VM on the same bridge
+        type filter hook forward priority filter; policy accept;
+        iifname != @vm_taps return
+        oifname != @vm_taps return
+        iifname @mgmt_taps drop                # mgmt is host <-> VM only
+        ether type arp accept
+        ct state established,related accept    # needs: modprobe nf_conntrack_bridge
+        iifname "fe-1-wan" oifname "tun-1-wan" udp dport 51820 accept   # spoke -> hub WireGuard
+        iifname "be-1-wan" oifname "tun-1-wan" udp dport 51821 accept
+        drop                                   # fe-1 <-> be-1 never directly
+    }
+}
+
+# --- Layer 3: packets the host routes or receives ---
+table inet vmfw
+delete table inet vmfw
+table inet vmfw {
+    chain forward {                            # VM egress: default deny
+        type filter hook forward priority filter; policy accept;
+        iifname { "wan", "mgmtbr1" } oifname { "wan", "mgmtbr1" } drop   # no VM-to-VM through the host
+        ct state established,related accept
+        # Exceptions go here, before the drops, and only those the design needs:
+        #   LAN -> app on fe-1 (lab :150), VM -> gateway on 10.250.0.1:443 (lab :155, pin ct original daddr/port)
+        iifname { "wan", "mgmtbr1", "site-a", "site-hub", "site-c" } drop
+        oifname { "wan", "mgmtbr1", "site-a", "site-hub", "site-c" } drop
+    }
+
+    chain input {                              # traffic to the host itself: the management plane
+        type filter hook input priority filter; policy accept;
+        iifname "wan" ct state established,related accept
+        iifname "wan" drop
+        iifname "mgmtbr1" ct state established,related accept
+        iifname "mgmtbr1" ip daddr $mgmt_ip udp dport { 53, 123 } accept     # DNS, NTP
+        iifname "mgmtbr1" ip daddr $mgmt_ip tcp dport { 53, 3128 } accept    # DNS over TCP, Squid
+        iifname "mgmtbr1" icmp type { echo-request, destination-unreachable, time-exceeded } accept
+        iifname "mgmtbr1" drop                 # host sshd, aardvark-dns, anything added later
+    }
+}
+```
+
+`policy accept` with drops matched on the VM interfaces is deliberate. The same hooks carry Podman's and libvirt's own traffic, and a global `policy drop` would break the containers. The `table` / `delete table` / `table {...}` idiom replaces each table in one transaction, so the VMs are never unfiltered during a reload.
+
+**What each part buys, and what to cut if time is short:**
+
+| Part | Size | Risk it closes | Verdict |
+|---|---|---|---|
+| `inet` forward | 4 rules, plus the exceptions | VM egress to the LAN and internet; VM-to-VM through the host; VMs reaching published container ports such as Vault | Must |
+| `inet` input | 7 rules | VMs reaching host sshd, aardvark-dns, and any host service added later | Must |
+| `bridge` forward, `iifname @mgmt_taps drop` | 1 rule | Lateral movement over the shared mgmt network, for example fe-1 to be-1's sshd or k3s API | Must |
+| `bridge` prerouting (anti-spoofing) | 4 rules and a set | A VM using another VM's address to pass Squid's or Traefik's source-IP checks | Must if anything trusts source IPs; otherwise optional |
+| `bridge` forward, the wan rules | 5 rules, plus `nf_conntrack_bridge` | fe-1 and be-1 talking directly over the underlay, around the hub | Needed if the design says VPCs talk only through the hub; otherwise a Known limitation |
+| The lab's extras: ARP and `established` limited to the spoke-hub pairs, the destination-address check on wan | about 10 rules | ICMP and broadcast edge cases | Skip; mention as Known limitations |
+
+**Load order and reboot.** The tables live in memory only, so load them before any VM starts, and again after every reboot. Two ways that work: VMs with `autostart = false` that only the pipeline starts after the rules are loaded (the lab's way, with the `/run/lab/vmfw.loaded` marker checked by the terraform job), or a small systemd unit that runs `modprobe nf_conntrack_bridge` and `nft -f` at boot, ordered before `libvirtd.service`. Never use `flush ruleset` in a file you load again later: it also removes Podman's and libvirt's tables.
+
+**Proof, run from each VM** (the lab's probe script is `review/2026-11-24/tests/isolation-probes.sh`, 30 probes):
+
+| Probe from fe-1 | Expected |
+|---|---|
+| `curl -m5 https://1.1.1.1` | timeout (no direct egress) |
+| `dig +time=3 @8.8.8.8 example.com` | timeout (no outside DNS) |
+| `dig @10.250.0.1 example.com` | `REFUSED` (no recursive DNS) |
+| `curl -x http://proxy.lab.test:3128 -sI http://archive.ubuntu.com/ubuntu/` | `200` (the allowed path works) |
+| `curl -x http://proxy.lab.test:3128 -sI https://example.com` | `403` (the allowlist works) |
+| `nc -zw3 10.250.0.1 22` | timeout (host sshd closed to VMs) |
+| `curl -m5 -k https://10.250.0.1:8200/v1/sys/health` | timeout (Vault closed to VMs) |
+| `nc -zw3 10.250.0.112 22` and `nc -zw3 198.51.100.13 22` | timeout (no fe-1 -> be-1 over mgmt or wan) |
+
+On the host, `sudo nft list ruleset | grep -B1 'counter packets [1-9]'` shows which drops fired (add `counter` to the drop rules you want to watch).
+
+**Background, two common questions:**
+- *Is an egress proxy normal?* Yes, in enterprise, on-prem and regulated networks. The usual patterns are a NAT gateway (no domain filtering; the public-cloud default), an egress firewall with domain rules (AWS Network Firewall, Azure Firewall), an explicit forward proxy like Squid (this lab), an internal mirror with no internet for the workloads (air-gapped sites), and private endpoints for the provider's own services. The explicit proxy's cost: every tool must be proxy-aware (`NO_PROXY`), and non-HTTP protocols cannot use it.
+- *How does a VM pick a NIC?* Per packet, by the destination IP in its routing table: the most specific route wins, and it names one interface (and maybe a gateway). DNS only turns a name into an IP. The source address comes from the same decision (the NIC's address, or the route's `src`). fe-1: `10.250.0.0/24` -> eth2, `10.3.0.0/16` -> wg0 with `src 10.1.1.10` (the outer WireGuard packet then goes out eth1), everything else -> the default route on eth1, where the host drops it. Debug with `ip route get <ip>`. Keep one default route per VM.
+
+**Firewalls on the VMs themselves:**
+
+| Control | Where it must live | Why there |
+|---|---|---|
+| VM egress, VM -> host services, anti-spoofing, VM <-> VM on the shared bridges | The host | A VM cannot change it, and the host sees every frame and packet |
+| VPC <-> VPC policy (what may cross the tunnels) | **The hub VM (tun-1)** | WireGuard traffic is encrypted on `wan`; the host's `bridge` rules see only UDP to 51820/51821. The hub is the only place the inner packets are visible, so its forward chain *is* the inter-VPC policy, like a transit gateway's route table and firewall |
+| Per-VM service exposure on fe-1 and be-1 | The guest, optional | Defense in depth only: a compromised VM's root can remove it. With the host rules and the hub's forward chain, be-1 is already reachable only from the host (mgmt) and from fe-1's one flow through the hub |
+
+The lab has guest rules on tun-1 only: `ansible/roles/wireguard/files/hub-forward.nft`. The forward chain has `policy drop` and accepts only established/related replies and new `fe-1 10.1.1.10 -> be-1 10.3.1.10 tcp 8000` from `wg0` to `wg1`. The input chain drops everything that arrives over a tunnel for tun-1 itself, except ping and replies, so a spoke cannot reach the hub's sshd through the tunnel. Ansible copies it to `/etc/nftables.conf` with `validate: nft -c -f %s` (a syntax error never gets installed) and enables `nftables.service`, so it is loaded at boot (`ansible/roles/wireguard/tasks/main.yml:50-66`). fe-1 and be-1 have none (deferred in the 2026-11-25 review).
+
+**Exam build:** the hub's ruleset is a must and already minimal: copy it. Guest rules on the spokes are optional; the one case for them is when you skip the host's `wan` rules (see the cut list above): then a few input rules on be-1 that drop everything on `eth1` except WireGuard are a cheap substitute. On a k3s node (be-1), never use `flush ruleset` or a forward `policy drop`: k3s keeps its own rules in nftables/iptables, and pod traffic is forwarded. Use your own table with the `table` / `delete table` idiom. `flush ruleset` is fine on tun-1 only because nothing else manages rules there. Use Ansible's `validate: nft -c -f %s` for every ruleset you install, the host's included.
+
+### D2: No recursive DNS for the VMs
+
+**Goal:** the VMs and their pods can resolve the lab's own names, and nothing else. Without this, a VM that has no route out can still send data out: it asks for `<data>.attacker.example`, a resolver on the host recurses, and the attacker's name server receives the data in the query name (and can answer with commands in TXT records). vmfw must allow udp 53 to the host, and the host does the internet part, so neither the forward chain nor Squid sees it. This was H1 in the 2026-11-25 review; tools such as iodine and dnscat2 build whole tunnels this way.
+
+**Why the VMs need no internet names:** every internet-bound tool goes through Squid, and the proxy resolves the name on the host. The VM sends the name to the proxy (`GET http://archive.ubuntu.com/...` or `CONNECT host:443`) and never looks it up itself. That holds only if every tool uses the proxy: apt (`Acquire::http::Proxy`), curl and the installers (`http_proxy`/`https_proxy`), k3s/containerd (proxy env), Flux (the proxy Secret). Each also needs `NO_PROXY` for the lab names and the cluster ranges.
+
+**Names the VMs and pods use** (live count of the repo, 2026-11-28):
+
+| Name | Used by |
+|---|---|
+| `proxy.lab.test` | apt, the k3s installer, the Flux CLI download (`ansible/group_vars/all.yml:3`) |
+| `prometheus.lab.test`, `loki.lab.test` | every VM's Alloy and k8s-monitoring (pushes) |
+| `gitea.lab.test` | be-1's Flux (pull) |
+| `vault.lab.test` | the pipeline on the host runner (not a VM) |
+
+**The rule: run an authoritative-only server.** In CoreDNS, recursion happens only if you add `forward`. A server that has only a `lab.test:53` block answers that zone and refuses every other name by default. The lab adds a `.:53` block with `template ANY ANY { rcode REFUSED }` only so that each refused query is logged (`services/coredns/conf/Corefile:14-27`). Before the fix, that block was `forward . 127.0.0.53`, which made CoreDNS a recursive resolver for the VMs (`git show d678c3d^:services/coredns/conf/Corefile`).
+
+Minimal Corefile for the exam (the lab's also binds the host's LAN IP for `app.lab.test`; drop that unless LAN clients must resolve the app):
+
+```
+lab.test:53 {
+    bind 10.250.0.1
+    hosts {
+        10.250.0.1 proxy.lab.test gitea.lab.test prometheus.lab.test loki.lab.test grafana.lab.test vault.lab.test
+    }
+    errors
+    log
+    reload
+}
+.:53 {                       # optional: only to log what is refused
+    bind 10.250.0.1
+    template ANY ANY {
+        rcode REFUSED
+    }
+    log
+}
+```
+
+Run it with `network_mode: host` so it can bind 10.250.0.1, and give the host the same names with the netplan routing domain `~lab.test` on `mgmtbr1` (Step 2.2). The VMs get `nameservers: [10.250.0.1]` from cloud-init.
+
+**Every other way a VM could reach a resolver, and what closes it:**
+
+| Leak path | What closes it |
+|---|---|
+| libvirt's own dnsmasq on each libvirt network forwards unknown names upstream | `dns = { enable = "no" }` on every libvirt network (`terraform/network.tf:9-11` and the other three). libvirt's `default` network (`virbr0`, NAT, dnsmasq on 192.168.122.1:53) still exists on the host: attach no VM to it |
+| Other resolvers on the host: aardvark-dns on 10.89.x.1:53, libvirt's dnsmasq on 192.168.122.1:53, CoreDNS on the LAN IP | The input chain allows DNS only to 10.250.0.1 and drops the rest from the VM interfaces (D1) |
+| Outside resolvers directly: 8.8.8.8:53, DNS over TLS on 853 | The forward chain drops all VM egress (D1) |
+| DNS over HTTPS through the proxy | Squid's allowlist names no DoH provider |
+| systemd-resolved fallback servers | None on Ubuntu 24.04 (live: `#FallbackDNS=` and no fallback in `resolvectl status`); the forward drop would block them anyway |
+| Pods | k3s's CoreDNS forwards non-cluster names to the node's resolver, 10.250.0.1, so the same rule covers them |
+
+**Option without a DNS server:** write the names into `/etc/hosts` on each VM with cloud-init, and on the host. That removes a service, a firewall hole (port 53) and the whole leak class. It works for the VMs, but pods do not read the node's `/etc/hosts`: Flux would need the names in k3s's CoreDNS through a `coredns-custom` ConfigMap with a `lab.server` key holding a `lab.test:53 { hosts {...} }` block (per the k3s documentation, not tested in this lab). Choose the DNS server when the design has a cluster that needs lab names, and `/etc/hosts` when it does not.
+
+**Detection:** each refused query lands in the CoreDNS log, the journal, and Loki: `{instance="host"} |= " REFUSED "`. A VM with many refused names is worth a look.
+
+**Proof, from a VM:**
+
+| Probe | Expected |
+|---|---|
+| `dig @10.250.0.1 proxy.lab.test +short` | `10.250.0.1` |
+| `dig @10.250.0.1 example.com` | `status: REFUSED` |
+| `getent hosts example.com` | no output (the VM cannot resolve internet names) |
+| `dig +time=3 @8.8.8.8 example.com` and `dig +time=3 @192.168.122.1 example.com` | timeout |
+| `curl -x http://proxy.lab.test:3128 -sI http://archive.ubuntu.com/ubuntu/` | `200`: the proxy resolves the name instead |
+
+### D3: VMs cannot reach the management plane
+
+**What the management plane is here:** everything that controls the lab. Reaching any of it from a VM means owning more than that VM.
+
+| Piece | How it is exposed | Path a VM would use | What closes it |
+|---|---|---|---|
+| Host sshd | tcp 22 on every host address (live: `0.0.0.0:22`) | 10.250.0.1:22 or 198.51.100.1:22 | `inet` input chain: on mgmt only DNS, NTP and Squid on 10.250.0.1; on wan only replies (D1) |
+| Other host listeners: aardvark-dns, libvirt's dnsmasq, CoreDNS on the LAN IP, anything added later | udp/tcp on host addresses | any host address | Same input chain: everything not listed is dropped |
+| Vault API | Published port 10.250.0.1:8200, a DNAT rule, so forwarded traffic | 10.250.0.1:8200 | `inet` forward chain drop (D1). Only the host reads Vault; the pipeline runs on the host |
+| Gitea admin, Grafana, Prometheus and Loki reads | Traefik on 10.250.0.1:443 (the one forward exception) | 10.250.0.1:443 | Traefik `host-only` allowlist, trusted because of anti-spoofing (D1, D4) |
+| Podman API, libvirt, systemd, D-Bus | Unix sockets in `/run`, not on the network | Only through a container that mounts them | Never mount `/`, `/run` or a container socket into a container: the Podman socket is host root. The lab's Alloy mounts `/` (C14, Step 3.0) |
+| Other VMs over mgmt | All VMs share `mgmtbr1` | fe-1 -> 10.250.0.112 (be-1's sshd, k3s API) | `bridge` forward: `iifname @mgmt_taps drop` (D1) |
+| The CI runner | Runs jobs as root on the host | A malicious commit or action, not the network | D5 |
+
+The intended direction stays open: the host (operator and runner) connects to the VMs over mgmt (`ssh`, Ansible), and the replies come back through the input chain's `established` rule.
+
+**Exam build:** nothing beyond D1 is needed for the network side: the input chain, the forward chain and the one mgmt-bridge drop cover every row except the sockets and the runner. Add two rules of practice: no container gets host sockets or `/`, and a host agent that needs host data gets only `/proc` and `/sys` read-only, or runs as a native service.
+
+**Proof, from fe-1:**
+
+| Probe | Expected |
+|---|---|
+| `nc -zw3 10.250.0.1 22` and `nc -zw3 198.51.100.1 22` | timeout |
+| `curl -m5 -k https://10.250.0.1:8200/v1/sys/health` | timeout |
+| `dig +time=3 @10.89.0.1 gitea.lab.test` | timeout |
+| `curl -s -o /dev/null -w '%{http_code}' https://grafana.lab.test/` | `403` (Traefik) |
+| `nc -zw3 10.250.0.112 22` | timeout |
+
+### D4: Telemetry reads are host-only; the VMs may only push
+
+**Why it matters (H2 in the 2026-11-25 review):** Loki (`auth_enabled: false`) and Prometheus have no authentication of their own. Whoever reaches them can read every VM's logs (be-1's included, which can hold database errors and tokens), map the whole lab from the metrics, forge logs and metrics to mislead the operator, and delete logs through Loki's delete API to cover tracks. Before the fix, every VM could do all of that through Traefik.
+
+**The design: split each backend into two routes at the gateway.** The VMs need exactly one thing, to POST to the push path. Everything else is for the host.
+
+| Router | Rule | Priority | Allowlist |
+|---|---|---|---|
+| `loki-push` | `Host(loki.lab.test) && Path(/loki/api/v1/push) && Method(POST)` | 100 | `vms-and-host` |
+| `loki` | `Host(loki.lab.test)`: query, labels, delete, UI | 1 | `host-only` |
+| `prometheus-write` | `Host(prometheus.lab.test) && Path(/api/v1/write) && Method(POST)` | 100 | `vms-and-host` |
+| `prometheus` | `Host(prometheus.lab.test)` | 1 | `host-only` |
+| `grafana` | `Host(grafana.lab.test)` | default | `host-only` |
+
+Traefik checks the highest priority first, so a VM's POST to the push path matches the push router, and any other request falls to the catch-all and gets 403. The explicit priorities avoid Traefik's default (the rule's length). The allowlists trust the TCP source address, which is safe only because of the anti-spoofing rules (D1) and because Podman does not masquerade the host's own calls (Step 3.8). Files: `services/traefik/dynamic/allowlists.yml`, `loki.yml`, `prometheus.yml`, `grafana.yml`.
+
+
+**How the split works, request by request.** Each request passes three parts in Traefik: a **router** (does its rule match?), a **middleware** (the allowlist: is this source IP on the list?), and a **service** (the backend). Both Loki routers point at the same service, the one Loki container: the split is two doors into the same room, each with its own guard. For each request Traefik takes, among the routers whose rule matches, the one with the highest priority; exactly one router handles a request.
+
+| Request from fe-1 (10.250.0.110) | `loki-push` matches? | `loki` matches? | Router chosen | Allowlist | Result |
+|---|---|---|---|---|---|
+| `POST /loki/api/v1/push` (Alloy) | yes | yes (Host only) | `loki-push` (100 > 1) | fe-1 is in `vms-and-host` | Loki stores it |
+| `GET /loki/api/v1/query_range` | no | yes | `loki` | fe-1 is not in `host-only` | 403 |
+| `GET /loki/api/v1/push` | no (not POST) | yes | `loki` | not in `host-only` | 403 |
+| `POST /loki/api/v1/delete` | no (other path) | yes | `loki` | not in `host-only` | 403 |
+
+Only one exact combination of path and method opens the VM door; every other request, including any new endpoint, falls to the host-only door. Traefik's access log names the router that handled each request (live 2026-11-28, from the host): `POST /loki/api/v1/push 204 loki-push@file`, `GET /loki/api/v1/push 405 loki@file`, `POST /loki/api/v1/delete 403 loki@file`, `GET /loki/api/v1/labels 200 loki@file`. Query it in Loki with `{instance="host"} |= "@file"`.
+
+**Where these rules live, and the two layers.** They are Traefik's own configuration on the host: the YAML files in `services/traefik/dynamic/`, mounted read-only into the Traefik container and watched by its file provider, so an edit applies live. This is HTTP-level (L7) filtering on host name, path and method, which nftables cannot see. The kernel firewall decides first whether a VM may reach 10.250.0.1:443 at all (`nftables-vmfw.nft:155`, D1); Traefik then decides what the VM may do there.
+
+```
+fe-1 -> nftables on the host (kernel, L3/L4)    forward :155: may this VM reach 10.250.0.1:443?   yes
+     -> Traefik on the host (userspace, L7)      router + allowlist: push only, else 403
+     -> Loki / Prometheus / Grafana              containers on lab-backend, no published ports
+```
+
+It works only because Traefik is the only way in: Loki, Prometheus and Grafana publish no ports and sit only on the `lab-backend` network. If Loki published `:3100` on the host, these rules would protect nothing. nginx or Caddy can do the same; what matters is the pattern: the gateway is the only path, rules match host, path and method, and the source-IP allowlist is trusted only because of the anti-spoofing rules.
+
+**Two settings behind the gateway, defense in depth:** `deletion_mode: disabled` in Loki (`services/monitoring/files/loki/loki.yml:33`), so even the host cannot delete logs through the API while retention still expires them; and Prometheus without `--web.enable-admin-api` (off by default, and the lab does not set it), so there is no API to delete series.
+
+**Exam build:** keep this as it is. It is two routers per backend and three allowlists, and it closes the biggest telemetry risk. Simpler alternatives are weaker or not simpler:
+- Pulling metrics instead (Prometheus scrapes node_exporter on each VM) removes the Prometheus push route, but each VM then exposes a port, the scrape list must know every target, and logs still need a push path.
+- Basic auth per VM on the push routes would stop a VM pushing under another VM's labels, but adds a secret per VM to distribute. List it as a Known limitation instead.
+
+**Known limitation:** the push routes are unauthenticated, so a VM can push logs or metrics under another VM's `instance` label. Loki and Prometheus store whatever arrives.
+
+**Proof.** Tell the layers apart by the body: Traefik's 403 is the plain text `Forbidden`, while the backend answers with its own message.
+
+| Probe | From | Expected |
+|---|---|---|
+| `curl https://loki.lab.test/loki/api/v1/labels` | fe-1 | `403 Forbidden` (Traefik) |
+| `curl -X POST -H 'Content-Type: application/json' -d '{"streams":[]}' https://loki.lab.test/loki/api/v1/push` | fe-1 | `422` from Loki ("at least one valid stream is required"): Traefik let it through |
+| `curl 'https://prometheus.lab.test/api/v1/query?query=up'` | fe-1 | `403 Forbidden` (Traefik) |
+| `curl https://grafana.lab.test/` | fe-1 | `403 Forbidden` (Traefik) |
+| `curl https://loki.lab.test/loki/api/v1/labels` | host | `200` (live 2026-11-28) |
+| `curl -X POST 'https://loki.lab.test/loki/api/v1/delete?query={instance="x"}&start=1'` | host | `403` from Loki: "deletion is not available for this tenant" (live 2026-11-28) |
+| The same empty push | host | `422` from Loki (live 2026-11-28) |
+
+### D5: CI secrets are read-only, and the runner is the real risk
+
+**How secrets reach the pipeline today:** Vault KV `kv/data/lab/pipeline/*` holds the SSH private key, the Flux token, the app database password and the app-edge certificate and key. `gitea.pipeline_secrets` stores the `lab-pipeline` AppRole's `VAULT_ROLE_ID` and `VAULT_SECRET_ID` as Gitea Actions secrets (`services/gitea/gitea.py:119-135`). Only the `ansible` job logs in: `hashicorp/vault-action@v4` reads the five values into step outputs, `webfactory/ssh-agent` loads the key, and `ansible-playbook` gets the rest as environment variables (`.gitea/workflows/ansible.yml:17-46`). The Ansible tasks that write secrets use `no_log: true` (`frontend`, `app_secrets`, `fluxcd`).
+
+**The risks, biggest first:**
+
+| # | Risk | Today | Fix | Exam verdict |
+|---|---|---|---|---|
+| 1 | **Job code runs as root on the host.** The runner is host mode (`labels: host:host`) under `User=root`. Any step (a commit, or a third-party action) can read `/var/lib/lab/vault-init.json`, the CA key and everything else. Against a malicious step, no Vault policy helps: host root beats it | `services/gitea/runner/files/config.yaml:10-11`, the unit's `User=root` (H3 in the 2026-11-25 review) | Control *what code runs*: rows 2 and 3. A non-root runner user helps less than it looks: Terraform needs libvirt, and libvirt access is root-equivalent (it can start a VM with a host disk attached) | Known limitation; do rows 2 and 3 |
+| 2 | **Third-party actions pinned by tag** and fetched from github.com on every run (Gitea's default actions source; `DEFAULT_ACTIONS_URL` is not set). A tag can be moved: in March 2025 the tags of `tj-actions/changed-files` were repointed to a commit that dumped CI secrets into the logs | `actions/checkout@v4`, `hashicorp/vault-action@v4`, `actions/upload-artifact@v4`, `webfactory/ssh-agent@v0.10.0` | Pin each by full commit SHA with the version as a comment: `uses: actions/checkout@<40-hex>  # v4.x.y`. Or use fewer actions: a `run:` step with `curl` to Vault and `ssh-agent`/`ssh-add` replaces two of them | **Must** (one line each) |
+| 3 | **Who can start a job.** Only pushes to the lab repo trigger runs, and Gitea is `host-only` at Traefik, so only the operator can push | Step 3.8, Step 5.2 | Keep it so: no workflows on `pull_request` from forks or other users, and keep Gitea unreachable from the VMs (D3) | **Must** (already true in this design) |
+| 4 | **The CI identity can write.** `lab-pipeline.hcl` allows `create`, `read`, `update` on `kv/data/lab/pipeline/*`, while every job only reads. Leaked AppRole credentials (Gitea's database is readable by the operator's uid, M2) could overwrite the SSH key or the app-edge certificate: a lasting foothold, or a man-in-the-middle on the app | `services/vault/policies/lab-pipeline.hcl:6-8` (C2) | `capabilities = ["read"]` | **Must** (one line) |
+| 5 | **Secrets in logs.** Gitea masks `secrets.*` values, but a multi-line value (a key, a certificate) or a debug `echo` can still leak | `no_log: true` on the three secret-writing tasks | Never print secrets; `no_log: true` on every task that handles one; no `set -x` in steps that see them | **Must** (habit) |
+| 6 | **Credential lifetime.** The pipeline's `secret_id` lives 8760h and is set once (`gitea.py:127-129` returns early when both secrets exist) | Step 3.6, Step 4.4 | Rotate on each `update`, or shorter TTLs | Known limitation (the one-year cliff, Phase 3) |
+
+**Simplest secret setup for the exam:**
+- If the exam requires a secrets manager: one AppRole for CI with a **read-only** policy on one path, its `role_id`/`secret_id` as CI secrets, and only the job that needs them logs in. Bootstrap uses the root token from a root-only file (no bootstrap AppRole, no root revocation; see the Phase 3 discussion).
+- If it does not: Gitea Actions secrets alone. Fewer moving parts; you lose central audit and rotation, which you then list as a limitation.
+
+**Proof:**
+- `grep -rn 'uses:' .gitea/workflows/ | grep -v '@[0-9a-f]\{40\}' | grep -v 'uses: \./'` prints nothing (every external action is pinned by SHA).
+- With the pipeline's credentials, a read of `kv/data/lab/pipeline/ssh` returns 200, and a write to it returns `403 permission denied`.
+- A failed run's log shows `***` where a secret was used, never the value.
+
+### D6: The CA: enterprise versus the exam
+
+**What a PKI costs.** Issuing a certificate is cheap. A PKI costs three things: getting the root into every client's trust store, protecting the signing keys, and renewing or replacing certificates before they expire. A client accepts a server certificate when it can chain the signatures to a root in its trust store, a SAN matches the name it asked for, the date is inside the validity, and the usage allows `server auth`. Whoever holds a CA's private key can mint a valid certificate for any name those clients accept.
+
+**The lab (live 2026-11-28):**
+
+| Certificate | Held by | SANs | Notes |
+|---|---|---|---|
+| `ca` (root) | `state/pki/ca-key.pem`, root 0600, on the host, git-ignored (`/state/`) | none | ECDSA P-256, `CA:TRUE`, `keyCertSign, cRLSign`, 1 year, no name constraints, no CRL or OCSP, online (used on every run) |
+| `gateway` | Traefik on the host | gitea, grafana, prometheus, loki `.lab.test` | One leaf, four names, one process |
+| `vault` | Vault on the host, published on `10.250.0.1:8200` | `vault.lab.test`, `10.250.0.1`, `127.0.0.1` | Its only clients are on the host: the bootstrap and the runner's `ansible` job (`.gitea/workflows/ansible.yml:20`) |
+| `app-edge` | fe-1 (the key travels through Vault KV and Ansible) | `app.lab.test` | Key generated on the host, not on fe-1 |
+
+All four expire on 2027-11-24 21:28 GMT. Servers send the leaf only (chain depth 0) because there is no intermediate. `ca.pem` reaches the host's clients, the runner's copy, `NODE_EXTRA_CA_CERTS`, the Flux Secret and every VM's system trust store (cloud-init `ca_certs.trusted`, `terraform/cloud-init/user-data.yaml.tftpl:16-19`).
+
+**An enterprise PKI:**
+
+```
+Offline root CA     air-gapped or in an HSM, 10-20 years, used only at key ceremonies to sign intermediates
+ |-- issuing CA "servers"    online (HSM, Vault PKI, AD CS, AWS Private CA, step-ca), 2-5 years
+ |     `-- leaf certificates: days to 90 days, renewed automatically (ACME, cert-manager, Vault Agent)
+ |-- issuing CA "workloads"  mTLS for a service mesh or SPIFFE/SPIRE, leaves live hours
+ `-- issuing CA "dev/test"   a separate trust domain
+```
+
+| Practice | Problem it solves |
+|---|---|
+| Offline root, online intermediates | An online key will leak one day. If an intermediate leaks, revoke it and sign a new one with the root: the clients keep trusting the same root, so nothing is redistributed to thousands of machines. A leaked root means replacing it everywhere |
+| HSM | The key can be used but not copied |
+| Short-lived leaves, automatic renewal | Revocation works poorly (many clients never check a CRL or OCSP, or ignore a failed check), so certificates expire on their own; automation also removes the day everything expires at once |
+| Key generated on the server, CSR sent to the CA | The private key never leaves the machine that uses it |
+| Issuance policy and audit | Who may get which names (Vault PKI roles with `allowed_domains`, AD CS templates), and a log of every certificate |
+| Name constraints (`permitted;DNS:.corp.example`) | A leaked CA key cannot impersonate names outside the company. TLS-inspecting egress proxies (Zscaler and similar) are the exception: they need an unconstrained root to mint any name |
+| Inventory and expiry alerts | Nobody is surprised by an expiry |
+
+**Why one root is right for the exam.** Each enterprise layer defends against something a single host in a 10-day demo does not have:
+
+| Layer | On one host, for a demo |
+|---|---|
+| Intermediate CA | Helps only if the root key lives somewhere else. Here both keys would sit in `state/pki/` on the same disk: whoever reads one reads the other. Same blast radius, plus one more file and a chain that every server must send (forgetting the intermediate is a classic outage) |
+| No redistribution of trust | The clients are one host and three VMs built from code: a new root is a re-run |
+| HSM | No |
+| CRL / OCSP | No client here would check it. "Revoke" means a new root and a rebuild |
+| Short-lived leaves, automatic renewal | The demo lasts days, so a lifetime longer than the exam is enough. Vault's PKI engine could renew, but Vault needs its own certificate before Vault exists, so a static root comes first anyway |
+| Name constraints | Optional. The VMs trust the root for every name, but getting the key takes root on the host, which owns everything anyway |
+
+**Leaf count: one leaf per place TLS terminates.** A key protects every name on its certificate. Splitting names across several leaves helps only when different processes or machines hold the keys. Traefik serves all four gateway names from one process, so four leaves would be four key files in the same place: no gain. The lab has three termination points (Traefik, Vault, fe-1), hence three leaves. Roots are expensive (trust distribution); leaves from the same root cost one more entry in the issuing loop. Do not bend the design to reach a single leaf.
+
+**Exam build:**
+- One root and one leaf per termination point: the host gateway, plus fe-1 if the app terminates TLS there.
+- Vault: its clients are all on the host, so publish it on `127.0.0.1:8200` only (the `vault` leaf already has the `127.0.0.1` SAN). That removes Vault from the VMs' reach without relying on a firewall rule. Keep its own leaf (it is nearly free), or put Vault behind the gateway and drop it.
+- Generate the edge key on the host and ship it, as the lab does; generating it on fe-1 and signing a CSR is the production way.
+
+**Biggest risks, the must list:**
+1. The CA key: root-only 0600, never in git, never in a container mount or image, never copied to a VM. Only `ca.pem` is distributed.
+2. Clients verify: no `curl -k`, no `verify=False`, no `insecure_skip_verify`. Put `ca.pem` everywhere a client runs (host, VMs, CI, pods).
+3. The SANs cover every name and IP that clients use.
+4. Each server key is readable only by its service's user.
+5. A lifetime longer than the exam, and know the date: `openssl x509 -in ca.pem -noout -enddate`.
+
+**Known limitations to state:** online root, no intermediate, no revocation, manual renewal, every certificate expires the same day, keys generated centrally.
+
+**One-line answer for the examiner:** "In production: an offline root signing online intermediates, short-lived leaves renewed automatically, keys generated where they are used. On one host for a demo, an intermediate on the same disk adds no protection, so one root and one leaf per TLS termination point, and the rest are known limitations."
+
+### D7: TLS, step by step, and where the lab's traffic is plaintext
+
+**What TLS gives:** confidentiality (encryption), integrity (tampering is detected) and authentication (the server is who it claims to be). Encryption without authentication is worthless: a man in the middle runs two encrypted sessions and reads everything in between. Authentication is the CA's part.
+
+**The handshake (TLS 1.3), live against Traefik on 2026-11-28** (`openssl s_client -connect 10.250.0.1:443 -servername grafana.lab.test -CAfile state/pki/ca.pem -brief`: TLSv1.3, `TLS_AES_128_GCM_SHA256`, key exchange X25519, signature ECDSA with SHA256, verification OK):
+
+```
+client (host)                                                       Traefik 10.250.0.1:443
+1 ClientHello: TLS 1.3, cipher list, X25519 key share,
+  SNI = grafana.lab.test (sent in clear)                 ------->
+                                                                     2 picks the certificate by SNI (gateway leaf)
+                                                         <-------    3 ServerHello: cipher, its X25519 share
+              -- both sides now derive the same keys; everything after this is encrypted --
+                                                         <-------    4 Certificate: the gateway leaf
+                                                         <-------    5 CertificateVerify: a signature over the handshake
+                                                                       made with the gateway PRIVATE key
+                                                         <-------    6 Finished
+7 client checks the certificate (below), sends Finished  ------->
+8 GET / Host: grafana.lab.test (encrypted)               ------->
+```
+
+Step 4 alone proves nothing: a certificate is public, and anyone can copy `gateway.pem` and send it. Step 5 proves the server holds the matching private key. The certificate, signed by the CA, proves that this public key belongs to these names. Both are needed. The key exchange uses fresh (ephemeral) keys per connection, so a key stolen later cannot decrypt recorded traffic (forward secrecy).
+
+**What the client checks:**
+1. Chain: the leaf's issuer is `lab.test CA`; the client finds that root in its trust store and verifies the leaf's signature with the root's public key. The root is self-signed: trusting it is a configuration decision, the only one in the whole scheme.
+2. Name: the host name the client asked for is in the SAN list (modern clients ignore the CN).
+3. Dates: now is between notBefore and notAfter, which is why TLS depends on correct time.
+4. Usage: the leaf has `CA:FALSE` (it cannot sign certificates) and `serverAuth`; the root has `CA:TRUE` and `keyCertSign`.
+5. Revocation: not used here.
+
+**The CA's signature, by hand (live).** A certificate is three parts: the signed part (`tbsCertificate`: subject, SANs, public key, dates, issuer), the signature algorithm, and the signature. The CA signs SHA-256 of the signed part with its private key.
+
+```bash
+T=$(mktemp -d); CA=state/pki/ca.pem
+openssl x509 -in state/pki/gateway.pem -outform DER -out $T/gw.der
+openssl asn1parse -inform DER -in $T/gw.der | grep 'd=1'      # 4: signed part, 423: algorithm, 435: signature
+openssl asn1parse -inform DER -in $T/gw.der -strparse 4   -out $T/tbs.der -noout
+openssl asn1parse -inform DER -in $T/gw.der -strparse 435 -out $T/sig.der -noout
+openssl x509 -in $CA -pubkey -noout > $T/ca_pub.pem
+openssl dgst -sha256 -verify $T/ca_pub.pem -signature $T/sig.der $T/tbs.der    # Verified OK
+# change one byte of tbs.der (a SAN, a date) and the same command prints: Verification failure
+```
+
+Nobody can edit a certificate to add a name, but whoever holds `ca-key.pem` can sign a new one for any name.
+
+**How each failure looks (live 2026-11-28):**
+
+| Case | Result |
+|---|---|
+| Lab CA not trusted (the host's system store does not have it) | `curl https://grafana.lab.test/` exit 60 |
+| Name not in the SAN list | `Verify return code: 62 (hostname mismatch)` |
+| Unknown SNI (`nothing.lab.test`) | Traefik sends `TRAEFIK DEFAULT CERT`, self-signed: code 18 |
+| Date 2028-01-01 | `error 10 ... certificate has expired` |
+| TLS 1.1 offered to Traefik or Vault | `alert protocol version`: both refuse below TLS 1.2 by default; TLS 1.2 negotiates `ECDHE-ECDSA-AES128-GCM-SHA256` |
+| One byte of the certificate changed | `Verification failure` |
+
+Every case fails closed while clients verify. `curl -k`, `verify=False` or `validate_certs: false` turns all of them into success.
+
+**Where traffic is protected, and where it is plaintext:**
+
+| Path | Protection | Plaintext at | Verdict |
+|---|---|---|---|
+| Host clients -> Traefik :443 (Gitea, Grafana, Loki, Prometheus) | TLS, `ca.pem` passed explicitly | nowhere on the wire | OK |
+| VM Alloy -> Traefik push routes | TLS, lab CA in the VM's system store | nowhere | OK |
+| be-1 Flux -> Gitea | TLS, CA in the Flux Secret, plus the read-only token | nowhere | OK |
+| Bootstrap and runner -> Vault :8200 | TLS to Vault itself (own leaf) | nowhere | OK |
+| Traefik -> backends (`http://gitea:3000`, `loki:3100`, ...) | none | the `lab-backend` bridge inside the host | Accepted: TLS ends at the gateway, the usual pattern |
+| LAN browser -> fe-1 app :443 | TLS by gunicorn with the `app-edge` leaf | nowhere | OK if the client trusts the lab CA |
+| fe-1 -> be-1 API `http://10.3.1.10:8000` (`frontend/app.py:10`) | WireGuard, fe-1 -> tun-1 and tun-1 -> be-1 | **inside tun-1**: the hub decrypts, filters and re-encrypts, so it can read and change API traffic | Known limitation; TLS (or mTLS) from fe-1 to be-1 closes it. A cloud transit gateway or firewall appliance sees plaintext the same way |
+| VM -> Squid :3128 | HTTPS goes through a CONNECT tunnel: TLS end to end from the VM to the real site; no `ssl_bump` | Squid sees only host and port | OK |
+| apt over `http://` through Squid | GPG signatures on the repository metadata and packages | readable, not changeable | OK: integrity without confidentiality |
+| DNS to 10.250.0.1:53 | none | everything | OK: anti-spoofing and the mgmt VM-to-VM drop stop forged answers, and **TLS turns a DNS spoof into a failure, not a compromise** (a fake IP cannot show a valid certificate for the name) |
+| NTP | none | everything | A clock pushed forward or back makes certificates look expired or not yet valid: an outage, not a breach |
+| WireGuard tunnels | WireGuard's own keys, pinned per peer, no CA | nowhere | OK |
+| Host ssh -> VMs | SSH, host keys **not checked** (`StrictHostKeyChecking no`) | nowhere, but the first contact can be intercepted | Accepted only because mgmt is host-only and anti-spoofed (Phase 4) |
+
+**Verification switched off:** a repo-wide search finds one place, `ansible/roles/frontend/tasks/main.yml:83`, `validate_certs: false` on the health check of `https://127.0.0.1/` on fe-1 (the certificate names `app.lab.test`, not `127.0.0.1`). It is loopback, so there is no path for a man in the middle, but it is the pattern to avoid. Verifying instead: `curl --cacert /usr/local/share/ca-certificates/... --resolve app.lab.test:443:127.0.0.1 https://app.lab.test/`, or add `127.0.0.1` to the leaf's SANs.
+
+
+**How `ca.pem` reaches each client.** The host's system trust store does not have the lab CA (`curl https://grafana.lab.test/` fails with exit 60). Every client gets it explicitly, from one file:
+
+```
+state/pki/ca.pem   made by pki.up (Step 3.3); root-owned 0644 in a root-owned folder
+ |-- host Python reads it directly: vault_api (services/vault/vault.py:34), gitea_api (services/gitea/gitea.py:40),
+ |   wait_ready (services/monitoring/monitoring.py:42)
+ |-- git push: GIT_SSL_CAINFO (services/gitea/gitea.py:160)
+ |-- mounted read-only into containers: Vault (VAULT_CACERT, services/vault/compose.yaml:14,20), host Alloy (monitoring compose.yaml:72)
+ |-- copied to /etc/lab-runner/ca.pem (services/gitea/runner/runner.py:52)
+ |     |-- runner daemon ca_file, and GIT_SSL_CAINFO for every job (runner files/config.yaml:9,13)
+ |     |-- ansible job: NODE_EXTRA_CA_CERTS for hashicorp/vault-action, a Node program (.gitea/workflows/ansible.yml:10)
+ |     |-- Terraform var.lab_ca_cert_file (terraform/variables.tf:16) -> cloud-init ca_certs.trusted -> each VM's system store
+ |     |     (update-ca-certificates) -> the VM's Alloy, curl and apt trust it
+ |     `-- Ansible -> Flux Secret flux-git-auth ca.crt (ansible/roles/fluxcd/templates/flux-git-auth.yaml.j2:11) -> Flux,
+ |           reused by k8s-monitoring
+ `-- the operator's browser: imported by hand (README.md:63)
+```
+
+**Replace or add.** Some clients trust only the lab CA; others add it to the public roots:
+
+| Client | How | Trusts |
+|---|---|---|
+| Host Python (`ssl.create_default_context(cafile=...)`) | `cafile` given, so the system roots are not loaded | Only the lab CA. Live: `grafana.lab.test` OK, `github.com` fails with "unable to get local issuer certificate" |
+| git with `GIT_SSL_CAINFO` | replaces the CA bundle | only the lab CA |
+| vault-action with `NODE_EXTRA_CA_CERTS` | adds to Node's built-in roots | public roots plus the lab CA |
+| VMs (cloud-init `ca_certs`) | adds to the system store | public roots plus the lab CA; the VMs also reach real HTTPS sites through Squid |
+
+**How trust starts.** The first copy of a root must come over a channel that is already trusted, never over the network TLS is meant to protect; otherwise an attacker hands over their own root. Here: the host's own disk (root-owned), the cloud-init seed disk that libvirt attaches locally, and Ansible over SSH. Replacing `ca.pem` needs root on the host; replacing a VM's copy needs root on that VM.
+
+**Exam build:** keep TLS defaults (TLS 1.2+, ECDHE: Traefik and Vault already do this), TLS wherever credentials or secrets travel, clients that verify, `ca.pem` everywhere a client runs, and time sync. Be able to name each plaintext segment and why it is acceptable.
+
+### D8: Phase 4 (CI platform): security pass and simplification check
+
+**Live checks (2026-11-28):** Gitea 28.3.0 runs as host uid 1000 (`user`, the operator). Sign-up shows "Registration is disabled". Without credentials, both git endpoints under `/lab/lab.git/` (`git-upload-pack` and `git-receive-pack`) return 401. The anonymous user search lists `labadmin`. As the operator, without sudo, `/proc/<gitea pid>/root/etc/gitea/app.ini` (2 secret lines: `SECRET_KEY`, `INTERNAL_TOKEN`) and `.../var/lib/gitea/data/gitea.db` are readable. Every checkout uses `persist-credentials: false` (5 of 5). `/var/lib/lab/runner` is 0700 root. The VMs were off, so no probe from be-1.
+
+**Network paths:**
+
+| Path | Allowed | Enforced by |
+|---|---|---|
+| Host -> Gitea UI, API, push | yes | Traefik `gitea` router, `host-only` |
+| be-1 -> `/lab/lab.git/*` | yes, every method, push endpoint included | Traefik `gitea-flux` (`flux-and-host`), then Gitea: no credentials gives 401, and the Flux token is `read:repository`, so a push is refused. Two checks |
+| fe-1, tun-1 -> Gitea | no | 403 at Traefik |
+| Runner -> Gitea | outbound HTTPS polling only | The runner listens on no port: the only ways to make it run code are a push to Gitea or a runner registered with the token |
+| Jobs -> anywhere | everything the host can reach: VMs over mgmt (ssh), Vault, libvirt, the internet (github.com for actions) | Nothing: jobs are root processes in the host's network namespace (D5) |
+| Gitea container -> internet | probably (unverified) | `lab-backend` is not `internal: true`, and Podman gives such networks outbound NAT by default. Gitea needs no internet here. Check with `sudo podman exec gitea curl -sS -m5 -o /dev/null -w '%{http_code}\n' https://github.com` |
+
+**DNS and TLS:** nothing new. The host and the jobs resolve `gitea.lab.test` through the split DNS (Phase 3). Every Gitea call goes through Traefik over TLS; the admin password travels as Basic auth on each API call, which is acceptable only because of TLS plus `host-only`.
+
+**Secrets: where each one lives, and who can read it:**
+
+| Secret | Lives in | Readable by | If stolen |
+|---|---|---|---|
+| Gitea admin password | Vault `kv/data/lab/bootstrap/gitea-admin` | root (Vault root token) | full control of Gitea |
+| Runner registration token (still valid) | Vault `kv/data/lab/bootstrap/gitea-runner` | root | a rogue `host` runner receives jobs, the Actions secrets included |
+| `VAULT_ROLE_ID` / `VAULT_SECRET_ID` | Gitea Actions secrets: in `gitea.db`, encrypted with `SECRET_KEY` from `app.ini` | **any process running as the operator, no sudo** (both files readable through `/proc/<pid>/root`) | Vault login as `lab-pipeline`: the SSH key to every VM, the Flux token, the app secrets, and write access to them (C2). The biggest Phase 4 finding (M2, C14) |
+| `~/.ssh/lab_operator` | operator home, 0600, no passphrase | the operator's processes | ssh to every VM. By design: the operator is the admin |
+| Flux token | Vault `kv/data/lab/pipeline/gitea-flux`, and a Secret on be-1 | the pipeline; root on be-1 | read the repo |
+| Secrets inside a running job | environment of the job's processes | root (`/proc/<pid>/environ`) | masked in logs; `no_log` in Ansible |
+
+**SSH without host-key checks** (the aliases' `StrictHostKeyChecking no`, Ansible's `host_key_checking = False` in `ansible/ansible.cfg:3`): with key authentication an impostor cannot capture the private key, because the client's signature is bound to that one session. It would still receive Ansible's commands and every secret Ansible pushes (the database password, the edge key, the Flux token). What stops it: an impostor needs a VM's mgmt address on `mgmtbr1`, and the anti-spoofing and mgmt VM-to-VM rules prevent that (D1). Proper fixes: pre-generated host keys in cloud-init and a pinned `known_hosts`, or an SSH CA. Exam: Known limitation.
+
+**Minor:** the anonymous user search reveals `labadmin` (host-only, so low; `GITEA__service__REQUIRE_SIGNIN_VIEW: "true"` hides it). The Flux token belongs to the admin, so its `read:repository` scope covers every repo the admin sees (one repo here).
+
+**Simplification check:**
+
+| Lab piece | Exam | Why |
+|---|---|---|
+| Gitea from environment variables only, no `ports:`, behind the gateway with the host / repo-path split | keep | Little code, and it closes the exposure |
+| Admin through `gitea admin user create` | keep | One command, no API |
+| Admin password in Vault KV | simplify: a root-only file in `state/`, for every `bootstrap/` secret (see the follow-ups) | Gitea and Grafana setup no longer need Vault up and unsealed; on one host the protection is the same (Vault's unseal key is on the same disk) |
+| `ensure_org` + `ensure_repo` through the API | simplify: push-to-create (`GITEA__repository__ENABLE_PUSH_CREATE_USER: "true"`, private by default) in the admin's namespace, not tested here | Two API functions and the org disappear |
+| Registration token through the API, stored in Vault | simplify: `podman exec gitea gitea actions generate-runner-token` piped straight into `register`, never stored (check `--help`; not tested here) | Removes a Vault path and the rogue-runner risk |
+| Pipeline AppRole -> Actions secrets | keep if Vault is required (one PUT per secret); otherwise Actions secrets alone | |
+| Flux token | keep (the exam build uses Flux); create it with the CLI (see the follow-ups) | |
+| `host/ssh_access.py`, the operator key and the ssh drop-in | skip: put your existing public key in the Terraform variable, `ssh user@10.250.0.110` | A whole module gone |
+| Runner: host mode, systemd unit, checksum-verified download, `capacity: 1` | keep | |
+| Version upgrade logic, `OLD_USER` cleanup, crash-window recovery | skip | |
+| Gitea data under the login uid | fix if cheap: run Gitea as a uid that is not yours (C14) | It is what turns "malware as the operator" into "the pipeline's Vault identity" |
+
+**D8 follow-ups (2026-11-28):**
+
+*Push-to-create.* With `GITEA__repository__ENABLE_PUSH_CREATE_USER: "true"`, the first `git push` to `https://gitea.lab.test/labadmin/lab.git` creates the repo (private by default: `DEFAULT_PUSH_CREATE_PRIVATE`). Effect on the commands, not tested here:
+- First `up`: `gitea.up` no longer creates an org or a repo. `start_run` works unchanged: `main_differs` gets 404 for `branches/main` (turned into `{}`), so it pushes; the push creates the repo and `main`, and `on: push` (`.gitea/workflows/deploy.yml:3-5`) starts the run.
+- `update`: the repo exists, so nothing changes: push if `main` differs, else dispatch.
+- After `destroy` (Gitea's volumes deleted): the same as the first `up`.
+- The catch: repo-level Actions secrets need the repo, which no longer exists before the first push, and that push starts a run that needs them. Use user-level secrets instead: `PUT /api/v1/user/actions/secrets/{name}` (present in this Gitea's API) can be set before the push, and apply to every repo of the user (one repo here).
+- Values to change by hand: the owner in the repo path (`lab` -> `labadmin`): `config.py:13-15`, the `gitea-flux` `PathPrefix`, `flux-sync.yaml:9`.
+- After the first push, check `GET /api/v1/repos/labadmin/lab` shows `"private": true`: the settings now come from server defaults, not from explicit API fields.
+- Verdict: the least code (no org, two API functions gone), at the price of implicit settings. One `POST /api/v1/user/repos` call is the equally simple, more explicit alternative.
+
+*Where each secret should live: who consumes it?* The lab's KV paths already split them:
+
+| Secret | Consumed by | Exam |
+|---|---|---|
+| `bootstrap/gitea-admin`, `bootstrap/grafana-admin`, `bootstrap/gitea-runner` | the host bootstrap only | one root-only file, `state/secrets.json` (0600; `/state/` is git-ignored), generated once with `secrets.token_urlsafe(24)`, never replaced |
+| `pipeline/ssh`, `pipeline/app-db`, `pipeline/app-edge`, `pipeline/gitea-flux` | pipeline jobs, then the VMs | Vault with a read-only AppRole if the exam asks for a secrets manager; otherwise Gitea Actions secrets |
+| Vault's unseal key and root token | the host bootstrap | already a root-only file (`vault-init.json`) |
+
+The file loses Vault's audit log and central rotation, and gains independence from Vault: a sealed Vault after a reboot no longer blocks Gitea or Grafana. Habits that matter more than the store: never put a password on a command line (`/proc/<pid>/cmdline` is world-readable; the lab uses `--random-password` and parses the output, `services/gitea/gitea.py:60-66`); environment variables of a rootful container show in `podman inspect` (root only) and in `/proc/<pid>/environ` of the container's uid. `GF_SECURITY_ADMIN_PASSWORD` applies only when Grafana first creates its admin; changing it later does nothing, which is why the lab never replaces it.
+
+*Flux token, end to end:* `flux_token` -> `POST /users/labadmin/tokens` `{name: flux, scopes: [read:repository]}` -> Vault `pipeline/gitea-flux` -> the ansible job (`vault-action`, `FLUX_GIT_TOKEN`) -> Secret `flux-system/flux-git-auth` (`username`, `password` = token, `ca.crt` = the lab CA) -> GitRepository `lab-repo` (`https://gitea.lab.test/lab/lab.git`, every 1m) -> Traefik `gitea-flux` route (be-1 only, repo path only) -> Gitea checks the token. Properties: it can read but not push or administer; it travels only over verified TLS; it never expires; it sits base64-encoded in a Secret on be-1 (root on be-1 or anyone allowed to read Secrets in `flux-system` can take it). Simpler creation: `podman exec gitea gitea admin user generate-access-token --username labadmin --token-name flux --scopes read:repository --raw` prints only the token (check `--help`; not tested here). The token is shown once, so store it right away; if the name already exists, delete the old token first. Optional: store it straight as an Actions secret instead of Vault. Least privilege beyond this (a dedicated read-only `flux` user) changes nothing with one repo.
+
+*`host/ssh_access.py`* (54 lines plus the 21-line drop-in): finds the sudo user's home from `SUDO_UID`, creates `~/.ssh/lab_operator` (ed25519, no passphrase) as that user, installs `/etc/ssh/ssh_config.d/60-lab-ssh.conf` (aliases `fe-1`/`tun-1`/`be-1` -> mgmt IPs, `User user`, `StrictHostKeyChecking no`, `UserKnownHostsFile /dev/null`), and `runner.ensure_ssh_key` puts its public key on line 2 of `/etc/lab-runner/ssh.pub` -> Terraform -> cloud-init. Skip it: list your existing public key next to the pipeline's in the Terraform variable for authorized keys. You keep the property that matters (a personal key separate from the pipeline key), and lose the code: the `SUDO_UID` lookup, key generation as another user, a system-wide file in `/etc/ssh` that applies to every user, a second copy of the VM addresses, and a key that rebuilds every VM if it is ever regenerated. For aliases, write three lines in your own `~/.ssh/config`. Prefer `StrictHostKeyChecking accept-new` (trust on first use, then pinned) to `no`, and run `ssh-keygen -R 10.250.0.110` after a rebuild. Your own key can have a passphrase and live in ssh-agent; the lab's key has none, so any process running as you can use it.
+
+*The pipeline key stays.* Skipping `ssh_access.py` removes only the operator's personal key. Ansible never used it: it uses the pipeline key from `vault.ssh_key` (Step 3.7, `services/vault/vault.py:95-111`), generated once with `ssh-keygen` in a temporary folder that is deleted afterwards, stored only in Vault (`kv/data/lab/pipeline/ssh`, private and public halves), never on disk for long. The public half goes to line 1 of `/etc/lab-runner/ssh.pub` -> Terraform -> cloud-init. The private half reaches the ansible job through `vault-action` and is loaded into an in-memory agent by `webfactory/ssh-agent` (`.gitea/workflows/ansible.yml:32-35`); Ansible connects as `user` to each `mgmt_ip` (`terraform/inventory.tf:6-7`). Exam: if Vault is required, keep exactly this. Without Vault, generate the pair once into a root-only file and point Ansible at it (`ANSIBLE_PRIVATE_KEY_FILE`); the job runs as root on the host, so Vault would not protect the key from it anyway, and it removes a third-party action (`webfactory/ssh-agent`, D5). Keep the two keys separate either way: humans never hold the pipeline key, and either one can be removed from the authorized keys without touching the other.
+
+*What dropping `ssh_access.py` removes, exactly, and why the second key exists.* The operator key is the human's way into the VMs without the pipeline key: the pipeline key's private half lives only in Vault, so without a second key a human would have to pull the automation's key out with the root token (a copy on disk, and the logs cannot tell human from pipeline), or have no shell at all (the cloud-init user has no password for `virsh console`). It is needed to debug failed runs (`ssh be-1 sudo journalctl -u k3s`), to inspect (`kubectl`, `nft list ruleset` counters on tun-1), and to run every "from fe-1" probe in D1, D3 and D4. The exam keeps the access and drops the module: still two keys on every VM, your existing personal key instead of a generated one. Do not use the pipeline key for both: a copy in your home is usable by any process running as you, revoking it cuts off both, and the logs show one identity.
+
+| Removed | Where |
+|---|---|
+| `operator_key()`, `public_key()`, `up()`, `down()` (the whole module) | `host/ssh_access.py:18,24,30,51` |
+| The aliases file installed in `/etc/ssh/ssh_config.d/` | `host/files/60-lab-ssh.conf` |
+| `SSH_CONFIG_SRC`, `SSH_CONFIG_FILE`, `OPERATOR_KEY_NAME` | `host/config/config.py:65-68` |
+| `ssh_access.up()`, `ssh_access.down()` and the import | `main.py:11,46,53` |
+
+`runner.ensure_ssh_key` stays and changes one line (`services/gitea/runner/runner.py:65`): `keys = f"{pipeline}\n{Path('/home/<you>/.ssh/id_ed25519.pub').read_text().strip()}\n"`. Use an absolute path: Terraform runs in a pipeline job as root, so `~` there is `/root`, not your home. Letting the bootstrap write both public keys into one file (`/etc/lab-runner/ssh.pub`) and Terraform read only that file, as the lab does, keeps Terraform from needing to know your home at all.
+
+### D9: Phase 5 (trigger and first jobs): security pass and simplification check
+
+**Live checks (2026-11-28):** the last pipeline was run #8 (commit `0af7956`, succeeded 2026-11-26). Local `HEAD` is `2b35293` with `build-order.md` modified, so the next `update` commits and pushes it. `.gitignore` covers `/state/`, `*.tfstate*`, `terraform/.terraform/`; `/review/` is excluded in `.git/info/exclude`; `git add -A` respects both. Tracked files whose names look secret hold no secret: two Flux proxy Secrets with only `address: http://proxy.lab.test:3128`, and templates filled at run time. The provider lock file has 29 hashes. `requirements.txt` pins 8 versions without hashes.
+
+**The core risk: whatever reaches Gitea's `main` runs as root on the host and is applied to the cluster.**
+
+```
+edit in the checkout -> commit_changes (git add -A, as the operator) -> push HEAD -> Gitea main
+   |-- deploy run on lab-host: root on the host (check, image, terraform, ansible)
+   `-- Flux on be-1: applies kubernetes/ from main every minute
+```
+
+Writing to `main` therefore means root on the host and admin of the cluster. What protects it: pushes come only from the host (`host-only`, and be-1's route needs a write credential it does not have, D8) with the admin's credentials. What `git add -A` picks up, minus the ignores, goes into Gitea's history for good, into the runner's work folder, and onto be-1 through Flux. A secret committed by mistake has to be rotated; rewriting history does not undo the copies.
+
+**Network paths:**
+
+| Flow | Path | Authentication | TLS |
+|---|---|---|---|
+| `git push` (root) -> Gitea | 10.250.0.1:443 -> Traefik **`gitea-flux`** router (the push URL is under `/lab/lab.git/`; `flux-and-host` admits 10.250.0.1) -> `gitea:3000` | admin Basic header through `GIT_CONFIG_COUNT/KEY_0/VALUE_0` (`http.extraHeader`): never in argv or in a URL | `GIT_SSL_CAINFO`: only the lab CA |
+| `dispatch`, `follow_run` -> Gitea API | `gitea` router, `host-only` | admin Basic auth | lab CA only |
+| Runner -> Gitea (jobs, checkout, artifacts) | `host-only` | runner token, job token | `ca_file`, `GIT_SSL_CAINFO` |
+| Jobs -> internet | the host's own route (ens33), not Squid, no filter | none | public CAs |
+| Image handoff | `/var/lib/lab/images/frontend.tar` (0700 root) -> Ansible over SSH -> `podman load` on fe-1 (Phase 9) | pipeline key | SSH |
+
+DNS: `gitea.lab.test` resolves through the split DNS; github.com, the Terraform registry, cgr.dev and PyPI through the host's normal resolver. Only the VMs are restricted. A malicious job can exfiltrate freely, which is why controlling what code runs matters (D5).
+
+**What every run downloads, and how it is pinned:**
+
+| Download | From | Pinned by | Verdict |
+|---|---|---|---|
+| Actions (`checkout`, `upload-artifact`, `vault-action`, `ssh-agent`) | github.com | tag | Movable: pin by commit SHA (D5) |
+| Terraform providers | Terraform registry | lock file versions and hashes, `-lockfile=readonly` | Good |
+| Base images | cgr.dev | digest | Good |
+| Python packages | PyPI | version only | A release file on PyPI cannot be replaced, but `pip install --require-hashes` would also cover a new file added to an old version |
+| Trivy database and checks | Trivy's registry | none (newest each run) | Data, not code; a failed download fails the scan step |
+| `terraform`, `trivy`, `node` | Step 2.7 | checksums | Good |
+
+**Logs:** `follow_run` prints the last 30 lines of each failed job to the terminal (stderr only, not `state/bootstrap.log`). The runner masks secret values, but a multi-line value (a key, a certificate) can still slip through (D5).
+
+**Scans:** both Trivy scans are report-only (no `--exit-code`), so findings never stop a deploy. That is a choice to know and state.
+
+**Simplification check:**
+
+| Lab piece | Exam | Saves |
+|---|---|---|
+| `up` and `update` with the `state/initialized` marker and its gates | one idempotent command (for example `apply`), plus `teardown` and `destroy` | the marker, the gates, two code paths |
+| `main_differs` + `push` + `wait_for_run` + `dispatch` | `deploy.yml` with `workflow_dispatch` only; the bootstrap always runs `git push` (a no-op when `main` already has the commit), then `dispatch`, which returns the run id (`return_run_details=true`, already used) | `wait_for_run`'s polling by sha, and the rule that no other workflow may have `on: push`. Trade-off: a push alone no longer deploys (Flux still follows `main`). Not tested |
+| `follow_run` with the failed-job log tail | keep (decided 2026-11-28): a poll with a timeout, the run URL, the exit code, and the tail (about ten lines that save a lot of debugging); watch the live logs in the Gitea UI at the same time | |
+| C13 (detach on Ctrl-C, refuse while a run is active) | skip; the rule is "do not start an update while a run is active" | |
+| `deploy.yml` + four `workflow_call` files | one `deploy.yml` with four jobs chained by `needs:` (plus `teardown.yml`); the ansible job reads `secrets.VAULT_ROLE_ID` directly | four files and `secrets: inherit` |
+| `check`: fmt, validate, Trivy IaC scan | keep, and add a secret scan that fails the run: `trivy fs --scanners secret --exit-code 1 .` | |
+| `image`: build, save, scan twice (table and JSON), upload the report | build, save, scan once (the table in the job log) | `actions/upload-artifact` (one third-party action fewer) and the JSON scan |
+| Image as a tar over SSH, no registry | keep | a registry to run, secure and authenticate; fe-1 needs no registry access |
+| Chainguard images pinned by digest, uid 65532 | keep | |
+| Trivy database downloaded every run | keep; on a flaky network, `--skip-db-update` once a database is cached | |
+
+**Biggest risks (exam):** (1) `main` equals root: only the operator pushes, a secret scan gates the run, actions are pinned by SHA; (2) keep the integrity pins (lock file, digests, checksums); (3) know that the scans do not gate, or gate on fixable CRITICAL findings (`--exit-code 1 --severity CRITICAL --ignore-unfixed`).
+
+**Known limitations:** no review or branch protection (one operator), jobs have unrestricted internet from the host, scans are report-only, pip packages without hashes.
+
+*Watching the run in Gitea instead of polling (D9 follow-up).* Possible: bootstrap pushes or dispatches, prints the run URL (it already logs `run #N started; waiting for it to finish: <html_url>`), and exits; you watch the live job logs at `https://gitea.lab.test/lab/lab/actions`. What the wait in `follow_run` gives that the UI does not:
+
+| The wait gives | Without it |
+|---|---|
+| `bootstrap.sh`'s exit code is the pipeline's result (0 only on `success`) | bootstrap always exits 0 after the dispatch; "it worked" means only "the run started" |
+| `state/run.lock` is held until the run ends, so no second `bootstrap.sh` runs `platform_up` under a live job | the lock is released right away; an `update` started during a run can restart `lab-runner` (killing the job) or recreate Squid during the VMs' apt (Step 5.3, C13). `lab-deploy` orders runs against runs only |
+| A stuck run (runner down) ends with "timed out; is lab-runner running?" | the run sits in "waiting" in the UI |
+| Failed job log tails in the terminal | read them in the UI (live, and complete) |
+
+Who can watch: Gitea is `host-only`, so a browser on the host that trusts the lab CA (README.md:63), or an SSH tunnel from another machine (`ssh -L 8443:10.250.0.1:443 <host>` plus a hosts entry `127.0.0.1 gitea.lab.test`, so the TLS name still matches). Do not open Gitea to the LAN for this. The repo is private, so watching needs a login: the admin's, on your own screen; do not hand the admin password to a reviewer (a read-only account would be one more object to create).
+
+**Decision (2026-11-28): keep the polling.** Polling is the simplest way for a script to wait (Gitea cannot notify a command line without a webhook listener, which is more to build). Keep a minimal wait (a status loop with a timeout and the exit code, about ten lines) and watch the live logs in the UI at the same time. If you drop the wait entirely, add the rule "never start an update while a run is active", or one API call that refuses to start when a run is unfinished (C13 part 2).
+
+### D10: Phase 6 (Terraform): security pass and simplification check
+
+> **>>> STUDY: LEFT OFF HERE (2026-11-28) <<<** Not reviewed yet. Open: the source-MAC candidate gap (test it with the VMs running, or list it as a Known limitation).
+
+**Live checks (2026-11-28, after the host reboot):** the three domains are shut off; `/run/lab/vmfw.loaded` is absent (the VM firewall is not loaded, so the terraform job's guard would refuse to start them). fe-1's definition has no `<graphics>` (no VNC or SPICE listener), only a serial PTY, and no `<filterref>` (no libvirt nwfilter). `/var/lib/lab/pool` is `drwx--x--x root`. `libvirt_volume.base` downloads the image by URL with no checksum (`terraform/storage.tf:9-22`). The bridge rules pin each tap's source IP and ARP sender IP (`host/files/nftables-vmfw.nft:58-59`), not its source MAC.
+
+**Network paths created here:**
+
+| Network | Type | Host address | Carries | Who stops abuse |
+|---|---|---|---|---|
+| `site-a`, `site-hub`, `site-c` | isolated, one VM each | none | nothing but that VM (the VPC address) | nothing to stop: no other member, no host address; `inet` forward drops `site-*` anyway |
+| `wan` | **route mode**: the host routes it | 198.51.100.1 | WireGuard between VMs, the LAN's HTTPS DNATed to fe-1, every VM's default route | `inet lab_vmfw` (forward and input) and `bridge lab_sg` |
+| `mgmtbr1` (host bridge, Step 2.2) | host-only | 10.250.0.1 | the host's SSH and Ansible; the VMs' DNS, NTP, Squid, Traefik | `bridge lab_sg` (`mgmt_taps` drop) and the `inet` input chain |
+
+**Why no VM may run without the host firewall:** route mode plus `ip_forward=1` plus libvirt's own accept rules means the host would forward a VM's packets out `ens33`. Without NAT the replies never come back, but one-way exfiltration (DNS or any UDP to a LAN or internet address) works, and the VMs would reach every host listener. Three things stop it: domains have `autostart = false`, the terraform job checks the vmfw marker (Step 6.1), and the domains start only through an apply. The marker is a file, not a live check: a hand-run `nft flush ruleset` leaves it in place.
+
+**DNS and routing inside each VM:** static addresses only (no DHCP anywhere, so no rogue DHCP or DNS), one nameserver, 10.250.0.1 on eth2, and the default route via 198.51.100.1 on eth1, where the host drops everything except fe-1's replies to LAN clients.
+
+**Trust and secrets:**
+- `user-data` holds only public material (the two public keys and the lab CA), and so does the Terraform state (that user-data plus the `ansible_host` rows). Secrets travel Vault -> Ansible over SSH, never through Terraform. Keep it so: the state file, the seed ISO in the pool and `/var/lib/cloud` on the VM are all readable copies.
+- NoCloud seed instead of a metadata server: there is no `169.254.169.254` endpoint, so no server-side request forgery can fetch credentials from it (the classic cloud attack).
+- One account, `user`: keys only, password locked, `NOPASSWD: ALL`, root disabled, `ssh_pwauth: false`. Either private key is root on every VM. No console login is possible (no password), so the keys are also the only way in.
+- `cpu.mode = "host-passthrough"`: the guest sees the host CPU's features; side-channel protection between guests depends on the host's kernel and microcode. Note only.
+- The base image's integrity rests on HTTPS to cloud-images.ubuntu.com (public CA), with no checksum. Ubuntu publishes `SHA256SUMS` and its GPG signature next to the image.
+
+**Candidate gap, not tested (the VMs were off): source MACs are not pinned.** The bridge learns which port a MAC address lives on from the frames that pass `prerouting`, before the forward chain decides anything. A root user on tun-1 can send a frame from `tun-1-mgmt` with its own IP but fe-1's MAC (or a non-IP frame, which the prerouting checks do not look at). The bridge then sends the host's frames for fe-1 to tun-1's port. That gives denial of service and a passive read of plaintext host-to-fe-1 traffic (DNS answers, NTP, `http://` apt through Squid). It does not allow impersonation: tun-1's replies with fe-1's IP are dropped by the per-tap IP check, so it cannot complete a TCP handshake as fe-1 (no fake SSH server). The forward chain's destination check (`nftables-vmfw.nft:69`) covers VM-to-VM frames, not frames the host itself sends. Fix: one set pairing each tap with its MAC (the MACs are fixed in `compute.tf`) and `iifname . ether saddr != @lab_macs drop` in `prerouting`; libvirt's `clean-traffic` nwfilter is the libvirt-native alternative. Test with `bridge fdb show br mgmtbr1` before and after a spoofed frame.
+
+**Simplification check:**
+
+| Lab piece | Exam | Saves / gains |
+|---|---|---|
+| Guard: the `/run/lab/vmfw.loaded` marker file | a live check in the job: `nft list table inet lab_vmfw >/dev/null` (the job runs as root) | correct after a flush, and the marker code in `vmfw.py` goes |
+| `TMPDIR=/var/lib/lab/tfstate` | keep, with a comment (C9) | the provider keeps the seed ISO's path in state |
+| Exact pins, lock file, local state | keep | |
+| Base image by URL, no checksum | keep and state the limitation, or download once with a checksum check and give Terraform the local file if the provider accepts one (check the provider docs) | a teardown no longer downloads ~600 MB again |
+| Three isolated VPCs + routed `wan` + host `mgmtbr1` | keep the VPCs and mgmt. If nothing outside the host must reach the app, make `wan` isolated too (no host address, no default route in the VMs) | the host is unreachable over `wan`, the `wan` forward and input rules go, and a VM has no route to the internet at all: egress denied by routing as well as by the firewall |
+| One `locals.vms` map, fixed MACs | keep; keep the address table in one documented place, because no code checks the hand copies (R1) | |
+| `user-data`: one key-only sudo user, CA trust | keep | |
+| Overlays on one base, `replace_triggered_by` chain | keep, and know what rebuilds a VM (Step 6.7) | |
+| Serial console only, `autostart = false` | keep | |
+| `ansible_host` resources + the `cloud.terraform` inventory plugin | a static `inventory.ini` with the three fixed mgmt addresses | the ansible provider, the inventory collection and `terraform init` in the ansible job go; the cost is one more hand copy of three addresses |
+
+**Biggest risks (exam):** (1) no VM runs without the host firewall: `autostart = false` and a live guard; (2) no secret in user-data or state; (3) anti-spoofing whose sets match the fixed addresses (and MACs); (4) know the base image is trusted on HTTPS alone.
+
+**Known limitations:** keys plus `NOPASSWD: ALL` mean a key is root on every VM; MACs not pinned (if left so); no image checksum; host-passthrough CPU; any key or CA change rebuilds every VM (new host keys, new WireGuard keys, an empty database on be-1).
